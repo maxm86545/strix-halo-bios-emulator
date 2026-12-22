@@ -1,0 +1,48 @@
+# HP (own core, neither AMI nor Insyde)
+pmtimer 0x408 0x0
+# ZBook Ultra G1a: the second SMU mailbox
+smnack 0x3b10a08 0x3b10a68 0x1
+# Board controller: 256 pages of registers behind ports 0x900-0x9FF, page number in 0x9FF
+iopaged 0x900 0x0
+# Endpoint Security Controller ports. They must not read as FF: the driver would unload and leave a dangling event behind
+iorange 0x600 0x10
+iorange 0x200 0x10
+# SMM supervisor of the ZBooks, same fix as in base.regs, any offsets
+mempatch 0x7b000000 0x1000000 488b05????????493bc60f85????????443825???????? ??????????????3cff90??????????????????????????
+mempatch 0x7b000000 0x1000000 488b05????????48b9ff000000000000ff483bc175194885db7514488b05????????480d00ff0000488905???????? ????????????????????ffff??????????????????????????????????????????????35ff00??????????????????
+# ZBook Ultra G3a: busy bit of the LPC SPI controller
+pcipoke 0xa3 0xb8 0x0
+# USB4 bridges: the memory HP reserves for hot plug does not fit below 4 GB and it resets forever
+pcihide 0x9 0x0
+pcihide 0xa 0x0
+# HP renumbers buses: display 06:00.0, xHCI 08:00.0, NVMe 05:00.0 (C6, C8 and C5 before that)
+pcipass 0xc600 0xf0
+pcipass 0xc800 0xe8
+pcipass 0xc500 0xe0
+pcipass 0x600 0xf0
+pcipass 0x800 0xe8
+pcipass 0x500 0xe0
+pcipass 0xf0 0xffffff
+pcipass 0xe8 0xffffff
+pcipass 0xe0 0xffffff
+pciid 0xc500 0xa80c144d 0xa801144d
+pciid 0x500 0xa80c144d 0xa801144d
+# The boot core passes the entry point of the others through the upper CMOS bank
+cmoshi 0x72 0x0
+# SMI command port 0xB0
+smiport 0xb0 0x0
+# Endpoint Security Controller mailbox (0xFEDB1000, 0xFEDF1000 on the ZBooks): "done" with an empty answer. An echo of the request
+# would mean a pending security reset
+range 0xfedb0000 0x10000
+mmioreply 0xfedb1010 0x41 0x81 0xfedb1014 0x0
+mmioreply 0xfedb1010 0x48 0x88
+w1c 0xfedb100c 0x1
+range 0xfedf0000 0x10000
+mmioreply 0xfedf1010 0x41 0x81 0xfedf1014 0x0
+mmioreply 0xfedf1010 0x48 0x88
+w1c 0xfedf100c 0x1
+# AmdMemMcsrUserPreferenceDxe asks for a memory training older than 30 days to be repeated and resets. There is no boot loader to do
+# it, so report "trained on this boot"
+mempatch 0x7d000000 0x1000000 14e25f8232962c47af05af4da43510b91400000000000000 ????????????????????????????????????????01000000
+# Type bits of PCI bridge windows are read only, otherwise HP loses 64-bit windows. HP only: Insyde resets forever with this
+pcibridgero 0x1 0x0

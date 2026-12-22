@@ -1,0 +1,3303 @@
+AMD Strix Halo platform stubs for QEMU 11.2.0.
+
+Applies to a clean qemu-11.2.0 tree with "patch -p1". Everything is off unless STRIX_REGS is set in the environment.
+Changed in December 2026. Modified files keep their own licenses, new files are GPL-2.0-or-later.
+
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -897,10 +897,10 @@
+     CPUState *cpu;
+ 
+     if (tb_cflags(tb) & CF_PCREL) {
+-        /* A TB may be at any virtual address */
+-        CPU_FOREACH(cpu) {
+-            tcg_flush_jmp_cache(cpu);
+-        }
++        /*
++         * A TB may be at any virtual address, but there is no need to flush
++         * whole caches: tb_lookup() compares cflags and rejects CF_INVALID.
++         */
+     } else {
+         uint32_t h = tb_jmp_cache_hash_func(tb->pc);
+ 
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -36,6 +36,8 @@
+ #include "tcg/startup.h"
+ #include "tcg-accel-ops.h"
+ #include "tcg-accel-ops-mttcg.h"
++#include "hw/i386/strix_stub.h"
++#include "qemu/timer.h"
+ 
+ typedef struct MttcgForceRcuNotifier {
+     Notifier notifier;
+@@ -123,6 +125,131 @@
+     return NULL;
+ }
+ 
++/*
++ * Strix Halo firmware uses the boot core, the other 31 mostly wait for it. A thread for each of them costs more in wakeups than
++ * they compute, so they take turns in one thread
++ */
++static CPUState *shared_running;
++static QEMUTimer *shared_timer;
++
++static void shared_tick(void *opaque)
++{
++    CPUState *cpu = qatomic_read(&shared_running);
++    if (cpu) {
++        cpu_exit(cpu);
++    }
++    timer_mod(shared_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2);
++}
++
++static void shared_force_rcu(Notifier *notify, void *data)
++{
++    CPUState *cpu = qatomic_read(&shared_running);
++    if (cpu) {
++        cpu_exit(cpu);
++    }
++}
++
++void mttcg_kick_vcpu_thread(CPUState *cpu)
++{
++    tcg_kick_vcpu_thread(cpu);
++    strix_nap_end();
++}
++
++static void *shared_cpu_thread_fn(void *arg)
++{
++    static CPUState *ready[256];
++    Notifier force_rcu = { .notify = shared_force_rcu };
++    CPUState *cpu = arg;
++    int64_t idle_since = 0;
++
++    rcu_register_thread();
++    rcu_add_force_rcu_notifier(&force_rcu);
++    tcg_register_thread();
++    bql_lock();
++    qemu_thread_get_self(cpu->thread);
++    cpu->thread_id = qemu_get_thread_id();
++    cpu->neg.can_do_io = true;
++    current_cpu = cpu;
++    cpu_thread_signal_created(cpu);
++    qemu_guest_random_seed_thread_part2(cpu->random_seed);
++    shared_timer = timer_new_ms(QEMU_CLOCK_REALTIME, shared_tick, NULL);
++    timer_mod(shared_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2);
++
++    while (true) {
++        int n = 0, waiting = 0;
++        int64_t now = get_clock();
++
++        CPU_FOREACH(cpu) {
++            if (!cpu->cpu_index || !cpu->created) {
++                continue;
++            }
++            current_cpu = cpu;
++            qatomic_set(&cpu->exit_request, false);
++            qemu_process_cpu_events_common(cpu);
++            if (cpu_thread_is_idle(cpu) || !cpu_can_run(cpu)) {
++                continue;
++            }
++            if (!cpu_has_work(cpu) && strix_parked(cpu->cpu_index, now)) {
++                waiting++;
++                continue;
++            }
++            ready[n++] = cpu;
++        }
++        if (!n && !waiting) {
++            idle_since = 0;
++            qemu_cond_wait_bql(((CPUState *)arg)->halt_cond);
++            continue;
++        }
++        bql_unlock();
++        if (!n) {
++            idle_since = idle_since ? idle_since : now;
++            if (now - idle_since > 50 * SCALE_US) {
++                strix_nap(MIN(20 + (now - idle_since) / (10 * SCALE_US), 500));
++            }
++        } else {
++            idle_since = 0;
++        }
++        for (int i = 0; i < n; i++) {
++            cpu = ready[i];
++            if (qatomic_read(&cpu->stop)) {
++                continue;
++            }
++            current_cpu = cpu;
++            strix_unpark(cpu->cpu_index);
++            qatomic_set(&shared_running, cpu);
++            if (tcg_cpu_exec(cpu) == EXCP_ATOMIC) {
++                cpu_exec_step_atomic(cpu);
++            }
++            qatomic_set(&shared_running, NULL);
++        }
++        bql_lock();
++    }
++    return NULL;
++}
++
++static void shared_start_vcpu_thread(CPUState *cpu)
++{
++    static QemuThread *thread;
++    static QemuCond *halt_cond;
++    static CPUState *first;
++
++    if (!thread) {
++        first = cpu;
++        thread = cpu->thread;
++        halt_cond = cpu->halt_cond;
++        qemu_thread_create(thread, "CPU 1-31/TCG", shared_cpu_thread_fn, cpu, QEMU_THREAD_JOINABLE);
++        return;
++    }
++    g_free(cpu->thread);
++    qemu_cond_destroy(cpu->halt_cond);
++    g_free(cpu->halt_cond);
++    cpu->thread = thread;
++    cpu->halt_cond = halt_cond;
++    cpu->thread_id = first->thread_id;
++    cpu->neg.can_do_io = true;
++    cpu->created = true;
++}
++
+ void mttcg_start_vcpu_thread(CPUState *cpu)
+ {
+     char thread_name[VCPU_THREAD_NAME_SIZE];
+@@ -130,6 +257,11 @@
+     g_assert(tcg_enabled());
+     tcg_cpu_init_cflags(cpu, current_machine->smp.max_cpus > 1);
+ 
++    if (cpu->cpu_index && strix_shared_thread()) {
++        shared_start_vcpu_thread(cpu);
++        return;
++    }
++
+     /* create a thread per vCPU with TCG (MTTCG) */
+     snprintf(thread_name, VCPU_THREAD_NAME_SIZE, "CPU %d/TCG",
+              cpu->cpu_index);
+--- a/accel/tcg/tcg-accel-ops-mttcg.h
++++ b/accel/tcg/tcg-accel-ops-mttcg.h
+@@ -13,4 +13,7 @@
+ /* start an mttcg vCPU thread */
+ void mttcg_start_vcpu_thread(CPUState *cpu);
+ 
++/* wakes the shared thread too */
++void mttcg_kick_vcpu_thread(CPUState *cpu);
++
+ #endif /* TCG_ACCEL_OPS_MTTCG_H */
+--- a/accel/tcg/tcg-accel-ops.c
++++ b/accel/tcg/tcg-accel-ops.c
+@@ -203,7 +203,7 @@
+ 
+     if (qemu_tcg_mttcg_enabled()) {
+         ops->create_vcpu_thread = mttcg_start_vcpu_thread;
+-        ops->kick_vcpu_thread = tcg_kick_vcpu_thread;
++        ops->kick_vcpu_thread = mttcg_kick_vcpu_thread;
+         ops->handle_interrupt = tcg_handle_interrupt;
+     } else {
+         ops->create_vcpu_thread = rr_start_vcpu_thread;
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -432,7 +432,10 @@
+         offset = pc - db->pc_first;
+     } else {
+         int first_page_end_offset = -(db->pc_first | TARGET_PAGE_MASK);
+-        assert(db->pc_second_page != -1);
++        /* translator_ld returns before recording the second page if the first one is MMIO */
++        if (db->pc_second_page == -1) {
++            db->pc_second_page = pc & TARGET_PAGE_MASK;
++        }
+         assert((pc & TARGET_PAGE_MASK) == db->pc_second_page);
+         offset = pc - db->pc_second_page + first_page_end_offset;
+     }
+--- a/hw/i386/meson.build
++++ b/hw/i386/meson.build
+@@ -18,7 +18,7 @@
+ i386_ss.add(when: 'CONFIG_ISAPC', if_true: files('isapc.c'))
+ i386_ss.add(when: 'CONFIG_MICROVM', if_true: files('x86-common.c', 'microvm.c', 'acpi-microvm.c', 'microvm-dt.c'))
+ i386_ss.add(when: 'CONFIG_NITRO_ENCLAVE', if_true: files('nitro_enclave.c'))
+-i386_ss.add(when: 'CONFIG_Q35', if_true: files('pc_q35.c'))
++i386_ss.add(when: 'CONFIG_Q35', if_true: files('pc_q35.c', 'strix_stub.c'))
+ i386_ss.add(when: 'CONFIG_VMMOUSE', if_true: files('vmmouse.c'))
+ i386_ss.add(when: 'CONFIG_VMPORT', if_true: files('vmport.c'))
+ i386_ss.add(when: 'CONFIG_VTD', if_true: files('intel_iommu.c'))
+--- a/hw/i386/pc_q35.c
++++ b/hw/i386/pc_q35.c
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/i386/strix_stub.h"
+ #include "qemu/units.h"
+ #include "hw/acpi/acpi.h"
+ #include "hw/char/parallel-isa.h"
+@@ -279,6 +280,9 @@
+     /* init basic PC hardware */
+     pc_basic_device_init(pcms, isa_bus, x86ms->gsi, x86ms->rtc, !mc->no_floppy,
+                          0xff0104);
++    if (getenv("STRIX_REGS") || getenv("STRIX_LOG")) {
++        strix_stub_map_mmio();
++    }
+ 
+     if (pcms->sata_enabled) {
+         PCIDevice *pdev;
+--- a/hw/i386/strix_stub.c
++++ b/hw/i386/strix_stub.c
+@@ -0,0 +1,2194 @@
++/*
++ * AMD Strix Halo platform stubs, enough to run real firmware up to its setup menu.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * $STRIX_REGS is a table of rules, one per line; $STRIX_LOG is the access log (the first 16 accesses to an address, then every 4096th).
++ * Written values are remembered. BDF is (bus << 8 | dev << 3 | fn).
++ *
++ * Values:      smn ADDR VAL | mmio ADDR VAL | msr IDX VAL | io PORT VAL | cpuid LEAF SUB REG VAL (SUB 0xffffffff: any)
++ * Areas:       range BASE SIZE | iorange PORT COUNT | ramalias BASE RAMOFF SIZE | romfile BASE FILEOFF SIZE PATH
++ *              mmiomirror FROM TO | w1c BASE SIZE | mmioreply ADDR FROM TO [ADDR2 VAL2]
++ * SMN:         smnfile SMNBASE PATH | smnwin BASE SIZE SMNBASE | smnwindyn REG SMNBASE | smnsetbits ADDR BITS | smnaprelease ADDR 0
++ * Mailboxes:   smnack MSG RESP VAL | smureply MSG CMD ARG VAL | smuname MSG CMD ARG (CPU name from the MSRs, 4 characters by index ARG)
++ *              pspcopy MSG CMD OFF DST SIZE | pspbuf CMD OFF VAL | pspspi CMD 0
++ * PCI:         pci PATH ("lspci -xxxx") | pcibar BDF IDX SIZE | pcipoke BDF OFF VAL | pcihide BDF 0 | pcibridgero 1 0
++ *              pcipass BDF 0 (slot of a QEMU device) | pcipass BDF SRC (QEMU device from slot SRC, 0xffffff: none) | pciid BDF ID [SUBSYS]
++ *              barmem BDF CFGOFF SIZE PATH | barmirror FROMOFF TOOFF
++ * Flash:       spi BASE 0 | flashsave 1 0 | apcbflush 1 0 | apobuma APOB APCBOFF
++ * Controllers: ec PORT 0 | ecmem ADDR 0 | ecram ADDR VAL | ecsimple DATA CMD | idxport PORT CMDREG | iopaged BASE 0 | smbus BASE 0
++ * Other:       smiport PORT 0 | smistatbit ADDR BIT | resetport PORT 0 | cmoshi PORT 0 | uart BASE 0
++ *              pmtimer PORT 0 | pmtimermmio ADDR 0 | mempatch START SIZE FROM TO (hex, ?? matches or keeps any byte)
++ */
++#include "qemu/osdep.h"
++#include <sys/mman.h>
++#include "qemu/units.h"
++#include "system/memory.h"
++#include "system/address-spaces.h"
++#include "qemu/timer.h"
++#include "qemu/memalign.h"
++#include "system/reset.h"
++#include "system/runstate.h"
++#include "cpu.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pci_host.h"
++#include "hw/pci/pci_device.h"
++#include "exec/cpu-common.h"
++#include "hw/core/cpu.h"
++#include "hw/core/boards.h"
++#include "qapi/error.h"
++#include "hw/i386/strix_stub.h"
++#include "system/cpu-timers.h"
++#include "chardev/char-fe.h"
++#include "hw/rtc/mc146818rtc.h"
++#include "hw/rtc/mc146818rtc_regs.h"
++#include "qemu/bcd.h"
++#include "qemu/cutils.h"
++#include "qemu/seqlock.h"
++#include "system/rtc.h"
++#include "system/system.h"
++
++enum { SP_SMN = 1, SP_MMIO, SP_MSR, SP_IO, SP_PCI };
++static const char *spname[] = { "", "smn", "mmio", "msr", "io", "pci" };
++static GHashTable *pcicfg;
++static FILE *uartf;
++typedef struct { uint32_t bdf; int idx; uint64_t size; } StrixBarSize;
++static StrixBarSize barsizes[128];
++static int nbarsizes;
++static uint32_t pcihidden[32];
++static uint32_t pcipassed[16], pcipass_src[16];
++static struct { uint32_t bdf, id, subsys; } pciids[8];
++static int npciids;
++static struct { uint64_t base, size; } w1cs[16];
++static int nw1c;
++static uint64_t smistat_addr;
++static CPUState *smi_self_pending;
++static uint8_t ec_ram[256], ec_out, ec_obf, ec_state, ec_addr;
++static uint64_t ec_cmds, ec_mem, ec_port = 0x62;
++static uint8_t cmoshi_mem[128], cmoshi_idx;
++static uint8_t idxport_mem[256], idxport_idx, idxport_cmd;
++static uint8_t iopaged_mem[65536], iopaged_page;
++static bool pcibridgero_on;
++static uint8_t ecs_obf[16];   /* status reads left before an answer nobody takes disappears: HP waits for the buffer to be empty */
++static int necs;
++static bool cmoshi_on;
++static uint8_t smb_regs[0x20];
++static unsigned smb_starts;
++static bool smi_ticks_stopped;
++static int smi_unfreeze_cpu = -1;
++static uint32_t smistat_bit;
++static int npcipassed;
++static int npcihidden;
++typedef struct { MemoryRegion mr; uint8_t *buf; uint32_t bdf, cfg, size; bool mapped; void *range; } StrixBar;
++static StrixBar bars[4];
++static int nbars;
++typedef struct { uint32_t from, to; } StrixBarMirror;
++static StrixBarMirror barmirrors[8];
++static int nbarmirrors;
++typedef struct { uint64_t from, to; } StrixMirror;
++static StrixMirror mirrors[16];
++static int nmirrors;
++static uint8_t uart_lcr, uart_scr, uart_mcr;
++static CharFrontend uart_chr;
++static int uart_chr_state;
++static uint8_t uart_rx[256];
++static unsigned uart_rx_head, uart_rx_tail;
++static int uart_can_rx(void *opaque)
++{
++    return sizeof(uart_rx) - (uart_rx_head - uart_rx_tail);
++}
++static void uart_do_rx(void *opaque, const uint8_t *buf, int size)
++{
++    for (int i = 0; i < size && uart_rx_head - uart_rx_tail < sizeof(uart_rx); i++) {
++        uart_rx[uart_rx_head++ % sizeof(uart_rx)] = buf[i];
++    }
++}
++static void uart_chr_init(void)
++{
++    if (uart_chr_state) {
++        return;
++    }
++    Chardev *chr = qemu_chr_find("strixuart");
++    uart_chr_state = -1;
++    if (chr && qemu_chr_fe_init(&uart_chr, chr, NULL)) {
++        qemu_chr_fe_set_handlers(&uart_chr, uart_can_rx, uart_do_rx, NULL, NULL, NULL, NULL, true);
++        uart_chr_state = 1;
++    }
++}
++static uint32_t cf8;
++static uint32_t pci_smn_index;
++static bool have_pci;
++static GHashTable *vals, *counts;
++static FILE *logf;
++static bool inited;
++static GRecMutex stub_lock;
++static void __attribute__((constructor)) stub_lock_init(void) { g_rec_mutex_init(&stub_lock); }
++typedef struct { uint64_t base, size; int io; uint32_t smnbase; int bar; } StrixRange;
++static StrixRange ranges[64];
++static StrixRange bar_ranges[4];
++static int nranges;
++typedef struct { uint32_t leaf, sub; int reg; uint32_t val; } StrixCpuid;
++static StrixCpuid cpuids[4096];
++static int ncpuids;
++typedef struct { uint32_t msg, resp, val; } StrixAck;
++static StrixAck acks[16];
++static struct { uint32_t mbox, msg, reg, val; } smureplies[16];
++static int nsmureplies;
++static uint32_t smuname_mbox, smuname_msg, smuname_arg;
++static int nacks;
++typedef struct { uint64_t base, off, size; char path[200]; } StrixRom;
++static StrixRom roms[8];
++static int nroms;
++typedef struct { uint64_t base, off, size; } StrixAlias;
++static StrixAlias aliases[8];
++static int naliases;
++typedef struct { uint32_t addr, bits; } StrixSetBits;
++static StrixSetBits setbits[32];
++static int nsetbits;
++static struct { uint64_t addr, from, to, addr2, val2; } mmioreplies[8];
++static int nmmioreplies;
++static uint32_t smnwindyn_reg, smnwindyn_smn;
++static StrixRange smnwindyn_r;
++static MemoryRegion smnwindyn_mr;
++static bool smnwindyn_mapped;
++static void smnwindyn_set(uint32_t val);
++static uint32_t aprelease_addrs[8];
++static int naprelease;
++static int aprelease_next = 1;
++static uint8_t *smnfile_data;
++static bool apcbflush_on;
++static uint64_t apobuma_apob, apobuma_off[4];
++static int napobuma;
++static QEMUTimer *apobuma_timer;
++static void apcb_flush(void);
++typedef struct { uint32_t msg, cmd; uint64_t off, dst, size; } StrixPspCopy;
++static StrixPspCopy pspcopies[8];
++typedef struct { uint32_t cmd, off, val; } StrixPspBuf;
++typedef struct { uint64_t start, size; uint8_t from[64], to[64], fmask[64], tmask[64]; int len; bool done; } StrixMemPatch;
++static StrixMemPatch mempatches[16];
++static int nmempatches;
++static QEMUTimer *mempatch_timer;
++static bool flashsave_on, flash_dirty;
++static QEMUTimer *flashsave_timer;
++static void flash_save(void *opaque);
++static void flash_mark_dirty(void)
++{
++    flash_dirty = true;
++    if (flashsave_on && flashsave_timer && !timer_pending(flashsave_timer)) {
++        timer_mod(flashsave_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2000);
++    }
++}
++static StrixPspBuf pspbufs[16];
++static unsigned pspspi_cmd;
++static int npspbufs;
++static int npspcopies;
++static char smnfile_path[200];
++static uint8_t cmos_saved[256];
++static QEMUTimer *cmos_timer;
++static MC146818RtcState *cmos_rtc(void)
++{
++    Object *o = object_resolve_path_type("", TYPE_MC146818_RTC, NULL);
++    return o ? MC146818_RTC(o) : NULL;
++}
++static bool cmos_path(char *buf, size_t n)
++{
++    if (!smnfile_path[0]) {
++        return false;
++    }
++    g_autofree char *dir = g_path_get_dirname(smnfile_path);
++    snprintf(buf, n, "%s/cmos.bin", dir);
++    return true;
++}
++static void cmos_snapshot(uint8_t *c)
++{
++    MC146818RtcState *rtc = cmos_rtc();
++    memset(c, 0, 128);
++    for (int i = 0x0e; rtc && i < 128; i++) {
++        c[i] = mc146818rtc_get_cmos_data(rtc, i);
++    }
++    memcpy(c + 128, cmoshi_mem, 128);
++}
++/* The firmware takes a new CMOS for a dead battery and resets the clock, Lenovo even to an invalid century: return it to the host time */
++static void rtc_from_host(void)
++{
++    MC146818RtcState *rtc = cmos_rtc();
++    struct tm tm;
++    if (!rtc) {
++        return;
++    }
++    qemu_get_timedate(&tm, 0);
++    rtc->base_rtc = mktimegm(&tm);
++    rtc->last_update = qemu_clock_get_ns(rtc_clock);
++    rtc->offset = 0;
++    rtc->cmos_data[RTC_CENTURY] = to_bcd((tm.tm_year + 1900) / 100);
++}
++static void cmos_save(void *opaque)
++{
++    uint8_t c[256];
++    char path[256];
++    cmos_snapshot(c);
++    if (memcmp(c, cmos_saved, sizeof c) && cmos_path(path, sizeof path) &&
++        g_file_set_contents(path, (const char *)c, sizeof c, NULL)) {
++        memcpy(cmos_saved, c, sizeof c);
++    }
++    if (cmos_timer) {
++        timer_mod(cmos_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2000);
++    }
++}
++static void cmos_load(void)
++{
++    char path[256];
++    gchar *d = NULL;
++    gsize len = 0;
++    MC146818RtcState *rtc = cmos_rtc();
++    if (cmos_path(path, sizeof path) && g_file_get_contents(path, &d, &len, NULL) && len == 256) {
++        for (int i = 0x0e; rtc && i < 128; i++) {
++            mc146818rtc_set_cmos_data(rtc, i, (uint8_t)d[i]);
++        }
++        memcpy(cmoshi_mem, d + 128, 128);
++        if (logf) {
++            fprintf(logf, "cmos: loaded %s\n", path);
++        }
++    }
++    g_free(d);
++    cmos_snapshot(cmos_saved);
++    cmos_timer = timer_new_ms(QEMU_CLOCK_REALTIME, cmos_save, NULL);
++    timer_mod(cmos_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2000);
++}
++static uint8_t spiregs[0x100];
++static bool spi_4byte;
++static uint32_t smnfile_base;
++static size_t smnfile_size;
++
++uint32_t strix_smn_read_unlocked(uint32_t addr);
++void strix_smn_write_unlocked(uint32_t addr, uint32_t val);
++static uint64_t key(int sp, uint64_t a) { return ((uint64_t)sp << 56) | (a & 0x00ffffffffffffffULL); }
++
++static void init(void)
++{
++    if (inited) {
++        return;
++    }
++    inited = true;
++    vals = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
++    counts = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
++    const char *lp = getenv("STRIX_LOG");
++    logf = lp ? fopen(lp, "w") : NULL;
++    ranges[nranges++] = (StrixRange){ 0xFED80000, 0x10000, 0 };
++    ranges[nranges++] = (StrixRange){ 0xFEC10000, 0x1000, 0 };
++    ranges[nranges++] = (StrixRange){ 0xFEC20000, 0x1000, 0 };
++    const char *rp = getenv("STRIX_REGS");
++    FILE *f = rp ? fopen(rp, "r") : NULL;
++    char line[256];
++    while (f && fgets(line, sizeof line, f)) {
++        char sp[16], rg[8]; unsigned long long a, v, sb;
++        char path[200];
++        unsigned long long fb;
++        if (sscanf(line, "smnfile %lli %199s", &fb, path) == 2) {
++            gsize len = 0; gchar *buf = NULL;
++            if (g_file_get_contents(path, &buf, &len, NULL)) {
++                smnfile_data = qemu_memalign(0x10000, len);
++                memcpy(smnfile_data, buf, len);
++                g_free(buf);
++                smnfile_size = len; smnfile_base = fb;
++                g_strlcpy(smnfile_path, path, sizeof smnfile_path);
++            }
++            continue;
++        }
++        if (strncmp(line, "pci ", 4) == 0 && sscanf(line + 4, "%199s", path) == 1) {
++            FILE *pf = fopen(path, "r");
++            char pl[256]; uint8_t *cur = NULL;
++            pcicfg = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++            while (pf && fgets(pl, sizeof pl, pf)) {
++                unsigned b, d, fn, off, x[16];
++                if (sscanf(pl, "%x:%x.%x ", &b, &d, &fn) == 3 && strchr(pl, ' ') == pl + 7) {
++                    cur = g_malloc(4096);
++                    memset(cur, 0xff, 4096);
++                    g_hash_table_insert(pcicfg, GUINT_TO_POINTER((b << 8) | (d << 3) | fn), cur);
++                    continue;
++                }
++                if (cur && sscanf(pl, "%x: %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", &off, &x[0], &x[1], &x[2], &x[3], &x[4], &x[5], &x[6], &x[7],
++                                  &x[8], &x[9], &x[10], &x[11], &x[12], &x[13], &x[14], &x[15]) == 17 && off < 4096) {
++                    for (int k = 0; k < 16; k++) {
++                        cur[off + k] = x[k];
++                    }
++                }
++            }
++            if (pf) {
++                fclose(pf);
++            }
++            have_pci = true;
++            if (nranges < 62) {
++                ranges[nranges++] = (StrixRange){ 0xE0000000, 0x10000000, 2 };
++                ranges[nranges++] = (StrixRange){ 0xCF8, 8, 3 };
++            }
++            continue;
++        }
++        if (sscanf(line, "cpuid %lli %lli %7s %lli", &a, &sb, rg, &v) == 4 && ncpuids < 4096) {
++            int r = !strcmp(rg, "eax") ? 0 : !strcmp(rg, "ebx") ? 1 : !strcmp(rg, "ecx") ? 2 : 3;
++            cpuids[ncpuids++] = (StrixCpuid){ a, sb, r, v };
++            continue;
++        }
++        if (line[0] == '#' || sscanf(line, "%15s %lli %lli", sp, &a, &v) != 3) {
++            continue;
++        }
++        {   /* %lli is signed and saturates values with bit 63 set */
++            char t2[64], t3[64];
++            if (sscanf(line, "%*s %63s %63s", t2, t3) == 2) {
++                a = strtoull(t2, NULL, 0);
++                v = strtoull(t3, NULL, 0);
++            }
++        }
++        {
++            unsigned long long ms, mz; char mf[200], mt[200];
++            if (sscanf(line, "mempatch %lli %lli %199s %199s", &ms, &mz, mf, mt) == 4 && nmempatches < 16 && strlen(mf) == strlen(mt) && strlen(mf) / 2 <= 64) {
++                StrixMemPatch *mp = &mempatches[nmempatches++];
++                mp->start = ms; mp->size = mz; mp->len = strlen(mf) / 2;
++                for (int k = 0; k < mp->len; k++) {
++                    char hf[3] = { mf[2 * k], mf[2 * k + 1], 0 }, ht[3] = { mt[2 * k], mt[2 * k + 1], 0 };
++                    mp->fmask[k] = strcmp(hf, "??") != 0; mp->from[k] = mp->fmask[k] ? strtoul(hf, NULL, 16) : 0;
++                    mp->tmask[k] = strcmp(ht, "??") != 0; mp->to[k] = mp->tmask[k] ? strtoul(ht, NULL, 16) : 0;
++                }
++                continue;
++            }
++        }
++        {
++            unsigned long long ib, iv, is = 0;
++            if (sscanf(line, "pciid %lli %lli %lli", &ib, &iv, &is) >= 2 && npciids < 8) {
++                pciids[npciids].bdf = ib; pciids[npciids].id = iv; pciids[npciids].subsys = is; npciids++;
++                continue;
++            }
++        }
++        unsigned long long qc, qo, qv;
++        if (sscanf(line, "pspspi %lli", &qc) == 1) {
++            pspspi_cmd = qc;
++            continue;
++        }
++        if (sscanf(line, "pspbuf %lli %lli %lli", &qc, &qo, &qv) == 3 && npspbufs < 16) {
++            pspbufs[npspbufs++] = (StrixPspBuf){ qc, qo, qv };
++            continue;
++        }
++        unsigned long long pm, pc, pof, pd, pz;
++        if (sscanf(line, "pspcopy %lli %lli %lli %lli %lli", &pm, &pc, &pof, &pd, &pz) == 5 && npspcopies < 8) {
++            pspcopies[npspcopies++] = (StrixPspCopy){ pm, pc, pof, pd, pz };
++            continue;
++        }
++        unsigned long long m3, r3, v3;
++        {
++            unsigned long long ym, yc, yr, yv;
++            if (sscanf(line, "smuname %lli %lli %lli", &ym, &yc, &yr) == 3) {
++                smuname_mbox = ym; smuname_msg = yc; smuname_arg = yr;
++                continue;
++            }
++            if (sscanf(line, "smureply %lli %lli %lli %lli", &ym, &yc, &yr, &yv) == 4) {
++                if (nsmureplies < 16) {
++                    smureplies[nsmureplies].mbox = ym; smureplies[nsmureplies].msg = yc;
++                    smureplies[nsmureplies].reg = yr; smureplies[nsmureplies].val = yv; nsmureplies++;
++                }
++                continue;
++            }
++        }
++        if (sscanf(line, "smnack %lli %lli %lli", &m3, &r3, &v3) == 3 && nacks < 16) {
++            acks[nacks++] = (StrixAck){ m3, r3, v3 };
++            continue;
++        }
++        unsigned long long wb, ws, wsm;
++        if (sscanf(line, "smnwin %lli %lli %lli", &wb, &ws, &wsm) == 3 && nranges < 64) {
++            ranges[nranges++] = (StrixRange){ wb, ws, 5, wsm };
++            continue;
++        }
++        unsigned long long ab, ao, as;
++        if (nroms < 8 && sscanf(line, "romfile %lli %lli %lli %199s", &ab, &ao, &as, roms[nroms].path) == 4) {
++            roms[nroms].base = ab; roms[nroms].off = ao; roms[nroms].size = as;
++            nroms++;
++            continue;
++        }
++        if (sscanf(line, "ramalias %lli %lli %lli", &ab, &ao, &as) == 3 && naliases < 8) {
++            aliases[naliases++] = (StrixAlias){ ab, ao, as };
++            continue;
++        }
++        {
++            unsigned long long ra, rf, rt, ra2 = 0, rv2 = 0;
++            if (sscanf(line, "mmioreply %lli %lli %lli %lli %lli", &ra, &rf, &rt, &ra2, &rv2) >= 3) {
++                if (nmmioreplies < 8) {
++                    mmioreplies[nmmioreplies].addr = ra; mmioreplies[nmmioreplies].from = rf; mmioreplies[nmmioreplies].to = rt;
++                    mmioreplies[nmmioreplies].addr2 = ra2; mmioreplies[nmmioreplies].val2 = rv2; nmmioreplies++;
++                }
++                continue;
++            }
++        }
++        if (!strcmp(sp, "smnsetbits")) {
++            if (nsetbits < 32) {
++                setbits[nsetbits++] = (StrixSetBits){ a, v };
++            }
++            continue;
++        }
++        if (!strcmp(sp, "pcibridgero")) {
++            pcibridgero_on = a != 0;
++            continue;
++        }
++        if (!strcmp(sp, "smnwindyn")) {
++            smnwindyn_reg = a;
++            smnwindyn_smn = v;
++            continue;
++        }
++        if (!strcmp(sp, "smnaprelease")) {
++            if (naprelease < 8) {
++                aprelease_addrs[naprelease++] = a;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "mmiomirror")) {
++            if (nmirrors < 16) {
++                mirrors[nmirrors++] = (StrixMirror){ a, v };
++            }
++            continue;
++        }
++        unsigned long long bb, bc, bs; char bf[200];
++        if (sscanf(line, "barmem %lli %lli %lli %199s", &bb, &bc, &bs, bf) == 4 && nbars < 4) {
++            StrixBar *b = &bars[nbars++];
++            b->bdf = bb; b->cfg = bc; b->size = bs;
++            b->buf = g_malloc0(bs);
++            gsize len = 0; gchar *buf = NULL;
++            if (strcmp(bf, "-") && g_file_get_contents(bf, &buf, &len, NULL)) {
++                memcpy(b->buf, buf, MIN(len, bs));
++                g_free(buf);
++            }
++            continue;
++        }
++        unsigned long long po, pv;
++        if (sscanf(line, "barpoke %lli %lli", &po, &pv) == 2 && nbars) {
++            StrixBar *b = &bars[nbars - 1];
++            if (po + 4 <= b->size) memcpy(b->buf + po, &(uint32_t){ pv }, 4);
++            continue;
++        }
++        unsigned long long kb, ko, kv;
++        if (sscanf(line, "pcipoke %lli %lli %lli", &kb, &ko, &kv) == 3 && pcicfg) {
++            uint8_t *c = g_hash_table_lookup(pcicfg, GUINT_TO_POINTER((guint)kb));
++            if (c && ko + 4 <= 4096) {
++                stl_le_p(c + ko, kv);
++            }
++            continue;
++        }
++        if (sscanf(line, "barmirror %lli %lli", &bb, &bc) == 2 && nbarmirrors < 8) {
++            barmirrors[nbarmirrors++] = (StrixBarMirror){ bb, bc };
++            continue;
++        }
++        unsigned long long pb, pi, ps;
++        if (sscanf(line, "pcibar %lli %lli %lli", &pb, &pi, &ps) == 3 && nbarsizes < 128) {
++            barsizes[nbarsizes++] = (StrixBarSize){ pb, (int)pi, ps };
++            continue;
++        }
++        if (!strcmp(sp, "pcipass")) {
++            if (npcipassed < 16) {
++                pcipass_src[npcipassed] = v;
++                pcipassed[npcipassed++] = a;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "pcihide")) {
++            if (npcihidden < 32) {
++                pcihidden[npcihidden++] = a;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "w1c")) {
++            if (nw1c < 16) {
++                w1cs[nw1c].base = a; w1cs[nw1c].size = v; nw1c++;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "smistatbit")) {
++            smistat_addr = a; smistat_bit = v;
++            continue;
++        }
++        if (!strcmp(sp, "ecsimple")) {
++            if (nranges < 63 && necs < 16) {
++                ranges[nranges++] = (StrixRange){ .base = a, .size = 1, .io = 16, .bar = necs };
++                ranges[nranges++] = (StrixRange){ .base = v, .size = 1, .io = 16, .bar = necs, .smnbase = 1 };
++                necs++;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "iopaged")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 0x100, 17 };
++            }
++            continue;
++        }
++        if (!strcmp(sp, "idxport")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 2, 15 };
++                idxport_cmd = v;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "cmoshi")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 2, 14 };
++            }
++            cmoshi_on = true;
++            continue;
++        }
++        if (!strcmp(sp, "smiport")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 2, 11 };
++            }
++            continue;
++        }
++        if (!strcmp(sp, "ec")) {
++            if (nranges < 63) {   /* 0x64 between them belongs to the i8042 */
++                ranges[nranges++] = (StrixRange){ a, 1, 12 };
++                ranges[nranges++] = (StrixRange){ a + 4, 1, 12 };
++                ec_port = a;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "smbus")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 0x20, 13 };
++            }
++            continue;
++        }
++        if (!strcmp(sp, "flashsave")) {
++            flashsave_on = a != 0;
++            continue;
++        }
++        if (!strcmp(sp, "apobuma")) {
++            if (napobuma < 4) {
++                apobuma_apob = a;
++                apobuma_off[napobuma++] = v;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "apcbflush")) {
++            apcbflush_on = a != 0;
++            continue;
++        }
++        if (!strcmp(sp, "ecmem")) {
++            ec_mem = a;
++            continue;
++        }
++        if (!strcmp(sp, "ecram")) {
++            ec_ram[a & 0xff] = v;
++            continue;
++        }
++        if (!strcmp(sp, "resetport")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 1, 10 };
++            }
++            continue;
++        }
++        if (!strcmp(sp, "spi")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 0x100, 8 };
++            }
++            spiregs[2] = 0xc0;
++            spiregs[0x50] = 1;   /* without it FlashDriverSmm puts NVRAM into the lower 16 MB */
++            continue;
++        }
++        if (!strcmp(sp, "uart")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 0x1000, 7 };
++            }
++            if (!uartf) {
++                const char *up = getenv("STRIX_UART");
++                uartf = up ? fopen(up, "w") : logf;
++            }
++            continue;
++        }
++        if (!strcmp(sp, "pmtimermmio")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 4, 6 };
++            }
++            continue;
++        }
++        if (!strcmp(sp, "pmtimer")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, 4, 4 };
++            }
++            continue;
++        }
++        if (!strcmp(sp, "range") || !strcmp(sp, "iorange")) {
++            if (nranges < 64) {
++                ranges[nranges++] = (StrixRange){ a, v, sp[0] == 'i' };
++            }
++            continue;
++        }
++        int s = !strcmp(sp, "smn") ? SP_SMN : !strcmp(sp, "mmio") ? SP_MMIO : !strcmp(sp, "msr") ? SP_MSR : !strcmp(sp, "io") ? SP_IO : 0;
++        if (s) {
++            uint64_t *k = g_new(uint64_t, 1), *pv = g_new(uint64_t, 1);
++            *k = key(s, a); *pv = v;
++            g_hash_table_replace(vals, k, pv);
++        }
++    }
++    if (f) {
++        fclose(f);
++    }
++    for (int i = 0; i < npcihidden && pcicfg; i++) {
++        g_hash_table_remove(pcicfg, GUINT_TO_POINTER(pcihidden[i]));
++    }
++    if (logf) {
++        fprintf(logf, "# strix_stub: regs=%s ranges=%d\n", rp ? rp : "(none)", nranges);
++        fflush(logf);
++    }
++}
++
++static void logacc(int sp, const char *rw, uint64_t a, uint64_t v, bool known)
++{
++    if (!logf) {
++        return;
++    }
++    static uint64_t tp[8];
++    static int ntp = -1;
++    if (ntp < 0) {
++        ntp = 0;
++        const char *e = getenv("STRIX_TRACEPORTS");
++        while (e && *e && ntp < 8) {
++            tp[ntp++] = strtoull(e, (char **)&e, 0);
++            if (*e == ',') {
++                e++;
++            }
++        }
++    }
++    for (int i = 0; (sp == SP_IO || (sp == SP_MMIO && rw[0] == 'W')) && i < ntp; i++) {
++        if (tp[i] == a) {
++            fprintf(logf, "T %" PRId64 " cpu%d %s %s %#" PRIx64 " %#" PRIx64 " RIP %#" PRIx64 "\n", (int64_t)g_get_real_time(), current_cpu ? current_cpu->cpu_index : -1, spname[sp], rw, a, v,
++                    current_cpu ? (uint64_t)X86_CPU(current_cpu)->env.eip + X86_CPU(current_cpu)->env.segs[R_CS].base : 0);
++        }
++    }
++    uint64_t k = key(sp, a);
++    uint64_t *c = g_hash_table_lookup(counts, &k);
++    if (!c) {
++        uint64_t *kk = g_new(uint64_t, 1);
++        *kk = k;
++        c = g_new0(uint64_t, 1);
++        g_hash_table_insert(counts, kk, c);
++    }
++    (*c)++;
++    if (*c <= 16 || (*c % 4096) == 0 || (sp == SP_PCI && rw[0] == 'W' && (a & 0xffc) == 0x18)) {
++        fprintf(logf, "%s %s %#" PRIx64 " %s %#" PRIx64 "%s n=%" PRIu64 "\n", spname[sp], rw, a, rw[0] == 'R' ? "->" : "<-", v,
++                known ? "" : (rw[0] == 'R' ? " UNKNOWN" : ""), *c);
++        fflush(logf);
++    }
++}
++
++static bool get(int sp, uint64_t a, uint64_t *v)
++{
++    uint64_t k = key(sp, a);
++    uint64_t *p = g_hash_table_lookup(vals, &k);
++    if (p) {
++        *v = *p;
++    }
++    return p != NULL;
++}
++
++static void put(int sp, uint64_t a, uint64_t v)
++{
++    uint64_t *k = g_new(uint64_t, 1), *pv = g_new(uint64_t, 1);
++    *k = key(sp, a); *pv = v;
++    g_hash_table_replace(vals, k, pv);
++}
++
++static void ap_wake(CPUState *cs, run_on_cpu_data d)
++{
++    /* HP puts the AP entry at 0x100FFFF0; from the usual vector an AP takes the BSP path and wipes its stack */
++    const char *apcs = getenv("STRIX_AP_RESET_CS");
++    if (apcs) {
++        CPUX86State *env = &X86_CPU(cs)->env;
++        uint32_t base = strtoul(apcs, NULL, 0);
++        cpu_x86_load_seg_cache(env, R_CS, base >> 4 & 0xffff, base, 0xffff,
++                               DESC_P_MASK | DESC_S_MASK | DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK);
++        env->eip = 0xfff0;
++    }
++    cs->halted = 0;
++}
++
++uint32_t strix_smn_read_unlocked(uint32_t addr)
++{
++    init();
++    if (smnfile_data && addr >= smnfile_base && addr - smnfile_base + 4 <= smnfile_size) {
++        uint32_t fv;
++        memcpy(&fv, smnfile_data + (addr - smnfile_base), 4);
++        if (logf && ((addr - smnfile_base) & 0xfff) == 0) {
++            fprintf(logf, "flash R %#x (offset %#x) -> %#x\n", addr, addr - smnfile_base, fv);
++            fflush(logf);
++        }
++        static int64_t pause_at = -2;
++        if (pause_at == -2) {
++            pause_at = getenv("STRIX_PAUSE_FLASH") ? (int64_t)strtoull(getenv("STRIX_PAUSE_FLASH"), NULL, 0) : -1;
++        }
++        if (pause_at >= 0 && addr - smnfile_base == pause_at) {
++            pause_at = -1;
++            qemu_system_vmstop_request_prepare();
++            qemu_system_vmstop_request(RUN_STATE_PAUSED);
++            if (current_cpu) {
++                cpu_exit(current_cpu);
++            }
++        }
++        return fv;
++    }
++    uint64_t v = 0;
++    bool known = get(SP_SMN, addr, &v);
++    logacc(SP_SMN, "R", addr, v, known);
++    return v;
++}
++
++void strix_smn_write_unlocked(uint32_t addr, uint32_t val)
++{
++    init();
++    for (int i = 0; i < nsetbits; i++) {
++        if (setbits[i].addr == addr) {
++            val |= setbits[i].bits;
++        }
++    }
++    put(SP_SMN, addr, val);
++    logacc(SP_SMN, "W", addr, val, true);
++    if (smnwindyn_reg && addr == smnwindyn_reg) {
++        smnwindyn_set(val);
++    }
++    bool aprel = false;
++    for (int i = 0; i < naprelease; i++) {
++        aprel |= aprelease_addrs[i] == addr;
++    }
++    if (aprel && val) {
++        CPUState *cs = qemu_get_cpu(aprelease_next);
++        if (logf) {
++            fprintf(logf, "aprelease: %#x written to %#x -> waking core %d%s\n", val, addr, aprelease_next, cs ? "" : " (no such core)");
++            fflush(logf);
++        }
++        if (cs) {
++            aprelease_next++;
++            async_run_on_cpu(cs, ap_wake, RUN_ON_CPU_NULL);
++            qemu_cpu_kick(cs);
++        }
++    }
++    for (int i = 0; i < npspcopies; i++) {
++        if (pspcopies[i].msg == addr && ((val >> 16) & 0xff) == pspcopies[i].cmd && smnfile_data && pspcopies[i].size == 0) {
++            uint64_t lo = 0, hi = 0, bp, q[4] = { 0 };
++            get(SP_SMN, 0x3810974, &lo);
++            get(SP_SMN, 0x3810978, &hi);
++            bp = (hi << 32) | (uint32_t)lo;
++            address_space_read(&address_space_memory, bp, MEMTXATTRS_UNSPECIFIED, q, sizeof q);
++            uint64_t src = q[1] & (smnfile_size - 1), dst = q[2], len = (uint32_t)q[3];
++            if (dst && len && src + len <= smnfile_size) {
++                address_space_write(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED, smnfile_data + src, len);
++                if (logf) {
++                    fprintf(logf, "pspcopy: command %#x - flash %#" PRIx64 "+%#" PRIx64 " -> %#" PRIx64 " (from the buffer)\n", pspcopies[i].cmd, src, len, dst);
++                }
++            }
++            continue;
++        }
++        if (pspcopies[i].msg == addr && ((val >> 16) & 0xff) == pspcopies[i].cmd && smnfile_data && pspcopies[i].off + pspcopies[i].size <= smnfile_size) {
++            address_space_write(&address_space_memory, pspcopies[i].dst, MEMTXATTRS_UNSPECIFIED, smnfile_data + pspcopies[i].off, pspcopies[i].size);
++            if (logf) {
++                fprintf(logf, "pspcopy: command %#x - flash %#" PRIx64 "+%#" PRIx64 " -> %#" PRIx64 "\n", pspcopies[i].cmd, pspcopies[i].off, pspcopies[i].size, pspcopies[i].dst);
++                fflush(logf);
++            }
++        }
++    }
++    if (addr == 0x3810970 && pspspi_cmd && ((val >> 16) & 0xff) == pspspi_cmd && smnfile_data) {
++        uint64_t lo = 0, hi = 0;
++        uint32_t q[8] = { 0 };
++        get(SP_SMN, 0x3810974, &lo);
++        get(SP_SMN, 0x3810978, &hi);
++        uint64_t qb = (hi << 32) | (uint32_t)lo;
++        address_space_read(&address_space_memory, qb, MEMTXATTRS_UNSPECIFIED, q, sizeof q);
++        uint64_t data = q[3] | ((uint64_t)q[4] << 32), phys = q[5];
++        uint32_t op = q[2], len = q[6];
++        static unsigned spi_logged;
++        bool ok = phys + len <= smnfile_size && len <= 0x100000;
++        if (ok && op == 2 && logf && current_cpu && getenv("STRIX_SPI_STACK_LEN") && len == strtoul(getenv("STRIX_SPI_STACK_LEN"), NULL, 0)) {
++            CPUX86State *env = &X86_CPU(current_cpu)->env;
++            uint64_t st[96] = { 0 };
++            address_space_read(&address_space_memory, env->regs[R_ESP], MEMTXATTRS_UNSPECIFIED, st, sizeof st);
++            fprintf(logf, "psp spi write %#x: RIP %#" PRIx64 " stack", len, (uint64_t)env->eip);
++            for (int k = 0; k < 96; k++) {
++                fprintf(logf, " %#" PRIx64, st[k]);
++            }
++            fprintf(logf, "\n");
++        }
++        if (ok && op == 2) {
++            uint8_t *t = g_malloc(len);
++            address_space_read(&address_space_memory, data, MEMTXATTRS_UNSPECIFIED, t, len);
++            for (uint32_t i = 0; i < len; i++) {
++                smnfile_data[phys + i] &= t[i];
++            }
++            g_free(t);
++            flash_mark_dirty();
++        } else if (ok && op == 3) {
++            memset(smnfile_data + phys, 0xff, len);
++            flash_mark_dirty();
++            if (logf && current_cpu && getenv("STRIX_SPI_STACK")) {
++                CPUX86State *env = &X86_CPU(current_cpu)->env;
++                uint64_t st[400] = { 0 };
++                address_space_read(&address_space_memory, env->regs[R_ESP], MEMTXATTRS_UNSPECIFIED, st, sizeof st);
++                fprintf(logf, "psp spi erase: cpu %d RIP %#" PRIx64 " RSP %#" PRIx64 " stack", current_cpu->cpu_index, (uint64_t)env->eip, (uint64_t)env->regs[R_ESP]);
++                for (int k = 0; k < 400; k++) {
++                    fprintf(logf, " %#" PRIx64, st[k]);
++                }
++                fprintf(logf, "\n");
++            }
++        }
++        if (logf && spi_logged++ < 4096) {
++            fprintf(logf, "psp spi: op %u flash %#" PRIx64 " length %#x data %#" PRIx64 "%s\n", op, phys, len, data,
++                    !ok ? " - outside the flash" : op != 2 && op != 3 ? " - unknown op" : "");
++            fflush(logf);
++        }
++    } else if (addr == 0x3810970 && logf) {
++        uint64_t lo = 0, hi = 0, buf;
++        uint32_t b[8] = { 0 };
++        get(SP_SMN, 0x3810974, &lo);
++        get(SP_SMN, 0x3810978, &hi);
++        buf = (hi << 32) | (uint32_t)lo;
++        address_space_read(&address_space_memory, buf, MEMTXATTRS_UNSPECIFIED, b, sizeof b);
++        fprintf(logf, "psp cmd %#x buffer %#" PRIx64 ": %08x %08x %08x %08x %08x %08x %08x %08x\n", (val >> 16) & 0xff, buf, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
++        for (int i = 0; i < npspbufs; i++) {
++            if (pspbufs[i].cmd == ((val >> 16) & 0xff)) {
++                uint32_t w = pspbufs[i].val;
++                address_space_write(&address_space_memory, buf + pspbufs[i].off, MEMTXATTRS_UNSPECIFIED, &w, 4);
++                fprintf(logf, "psp cmd %#x: reply [%#x] = %#x\n", pspbufs[i].cmd, pspbufs[i].off, w);
++            }
++        }
++    }
++    if (smuname_mbox && addr == smuname_mbox && val == smuname_msg) {
++        uint64_t k = 0, name = 0;
++        get(SP_SMN, smuname_arg, &k);
++        if (k < 12) {
++            get(SP_MSR, 0xc0010030 + k / 2, &name);
++        }
++        put(SP_SMN, smuname_arg, (uint32_t)(name >> (k % 2 * 32)));
++        if (logf) {
++            fprintf(logf, "mailbox %#x: name part %" PRIu64 " -> %#x\n", addr, k, (uint32_t)(name >> (k % 2 * 32)));
++        }
++    }
++    for (int i = 0; i < nsmureplies; i++) {   /* before the response: the firmware reads the result right after it */
++        if (smureplies[i].mbox == addr && smureplies[i].msg == val) {
++            put(SP_SMN, smureplies[i].reg, smureplies[i].val);
++            if (logf) {
++                fprintf(logf, "mailbox %#x: msg %#x -> [%#x] = %#x (smureply)\n", addr, val, smureplies[i].reg, smureplies[i].val);
++            }
++        }
++    }
++    for (int i = 0; i < nacks; i++) {
++        if (acks[i].msg == addr) {
++            put(SP_SMN, acks[i].resp, acks[i].val);
++            if (logf) {
++                fprintf(logf, "mailbox %#x: msg %#x -> resp %#x = %#x\n", addr, val, acks[i].resp, acks[i].val);
++                fflush(logf);
++            }
++        }
++    }
++}
++
++static bool strix_msr_read_unlocked(uint32_t idx, uint64_t *val)
++{
++    init();
++    uint64_t v = 0;
++    bool known = get(SP_MSR, idx, &v);
++    *val = v;
++    logacc(SP_MSR, "R", idx, v, known);
++    return known;
++}
++
++static void strix_msr_write_unlocked(uint32_t idx, uint64_t val)
++{
++    init();
++    put(SP_MSR, idx, val);
++    logacc(SP_MSR, "W", idx, val, true);
++}
++
++static PCIDevice *pci_pass(uint32_t bdf)
++{
++    static PCIBus *bus;
++    for (int i = npcipassed - 1; i >= 0; i--) {   /* the last line for a slot wins */
++        if (pcipassed[i] == bdf) {
++            uint32_t src = pcipass_src[i] ? pcipass_src[i] : bdf;
++            if (src == 0xffffff) {
++                return NULL;
++            }
++            if (!bus) {
++                Object *o = object_resolve_path_type("", TYPE_PCI_HOST_BRIDGE, NULL);
++                bus = o ? PCI_HOST_BRIDGE(o)->bus : NULL;
++            }
++            return bus ? pci_find_device(bus, src >> 8, src & 0xff) : NULL;
++        }
++    }
++    return NULL;
++}
++
++static uint64_t pci_rd(uint32_t bdf, uint32_t off, unsigned size)
++{
++    PCIDevice *pd = pci_pass(bdf);
++    if (pd) {
++        uint64_t pv = pci_host_config_read_common(pd, off, pci_config_size(pd), size);
++        for (int i = 0; i < npciids; i++) {
++            if (pciids[i].bdf != bdf) {
++                continue;
++            }
++            for (unsigned k = 0; k < size; k++) {
++                uint32_t o = off + k, w;
++                if (o < 4) {
++                    w = pciids[i].id;
++                } else if (o >= 0x2c && o < 0x30 && pciids[i].subsys) {
++                    w = pciids[i].subsys;
++                } else {
++                    continue;
++                }
++                pv = (pv & ~(0xffULL << (8 * k))) | ((uint64_t)((w >> (8 * (o & 3))) & 0xff) << (8 * k));
++            }
++        }
++        return pv;
++    }
++    uint8_t *c = pcicfg ? g_hash_table_lookup(pcicfg, GUINT_TO_POINTER(bdf)) : NULL;
++    uint64_t v = 0;
++    if (bdf == 0 && off >= 0xBC && off + size <= 0xC0) {
++        uint32_t sv = strix_smn_read(pci_smn_index);
++        return (sv >> ((off - 0xBC) * 8)) & (size == 4 ? 0xffffffffu : ((1u << (size * 8)) - 1));
++    }
++    if (bdf == 0 && off == 0xB8 && size == 4) {
++        return pci_smn_index;
++    }
++    for (unsigned i = 0; i < size; i++) {
++        v |= (uint64_t)(c ? c[(off + i) & 0xfff] : 0xff) << (8 * i);
++    }
++    static int log_absent = -1;
++    if (log_absent < 0) {
++        log_absent = getenv("STRIX_LOG_ABSENT_PCI") != NULL;
++    }
++    if (c || log_absent) {   /* bus scans would flood the log */
++        logacc(SP_PCI, size == 4 ? "R" : size == 2 ? "R16" : "R8", ((uint64_t)bdf << 12) | off, v, c != NULL);
++    }
++    return v;
++}
++
++static void pci_wr(uint32_t bdf, uint32_t off, uint64_t val, unsigned size)
++{
++    PCIDevice *pd = pci_pass(bdf);
++    if (pd) {
++        pci_host_config_write_common(pd, off, pci_config_size(pd), val, size);
++        return;
++    }
++    if (bdf == 0 && off == 0xB8 && size == 4) {
++        pci_smn_index = val;
++        return;
++    }
++    if (bdf == 0 && off == 0xBC && size == 4) {
++        strix_smn_write(pci_smn_index, val);
++        return;
++    }
++    uint8_t *c = pcicfg ? g_hash_table_lookup(pcicfg, GUINT_TO_POINTER(bdf)) : NULL;
++    if (c && size == 4 && off >= 0x10 && off < 0x28) {
++        int idx = (off - 0x10) / 4;
++        for (int k = 0; k < nbarsizes; k++) {
++            if (barsizes[k].bdf != bdf) continue;
++            uint64_t sz = barsizes[k].size;
++            if (barsizes[k].idx == idx) {
++                uint32_t flags = c[off] & ((c[off] & 1) ? 0x3 : 0xf);
++                val = (val & ~(uint32_t)(sz - 1) & ((c[off] & 1) ? ~0x3u : ~0xfu)) | flags;
++            } else if (barsizes[k].idx == idx - 1 && (c[0x10 + 4 * (idx - 1)] & 0x6) == 0x4) {
++                val &= (uint32_t)(~(sz - 1) >> 32);
++            }
++        }
++    }
++    /* the low nibbles tell the window type; once wiped, the firmware sees no 64-bit window */
++    bool bridge = pcibridgero_on && c && (c[0x0e] & 0x7f) == 1;
++    for (unsigned i = 0; c && i < size; i++) {
++        uint32_t o = (off + i) & 0xfff;
++        uint8_t b = val >> (8 * i);
++        if (bridge && (o == 0x1c || o == 0x1d || o == 0x20 || o == 0x22 || o == 0x24 || o == 0x26)) {
++            b = (b & 0xf0) | (c[o] & 0x0f);
++        }
++        c[o] = b;
++    }
++    for (int k = 0; k < nbars; k++) {
++        StrixBar *b = &bars[k];
++        if (!(c && bdf == b->bdf && off <= b->cfg + 7 && off + size > b->cfg)) {
++            continue;
++        }
++        uint64_t base = 0;
++        memcpy(&base, c + b->cfg, 4);
++        bool is64 = (base & 0x6) == 0x4, iommu = b->cfg != 0x10 && b->cfg != 0x14 && b->cfg != 0x18;
++        if (is64 || iommu) {
++            memcpy(&base, c + b->cfg, 8);
++        }
++        bool en = iommu ? (base & 1) : true;
++        base &= iommu ? ~0x3fffULL : ~0xfULL;
++        if (b->mapped) {
++            memory_region_del_subregion(get_system_memory(), &b->mr);
++            b->mapped = false;
++        }
++        if (en && base && base != (0xffffffffULL & ~0xfULL) && base < 0x100000000ULL) {
++            memory_region_add_subregion_overlap(get_system_memory(), base, &b->mr, 120);
++            b->mapped = true;
++        }
++        if (logf) {
++            fprintf(logf, "barmem %d: base %#" PRIx64 " %s\n", k, base, b->mapped ? "on" : "off");
++            fflush(logf);
++        }
++    }
++    logacc(SP_PCI, size == 4 ? "W" : size == 2 ? "W16" : "W8", ((uint64_t)bdf << 12) | off, val, true);
++}
++
++static void spi_exec(void)
++{
++    uint8_t op = spiregs[0x45], tx = spiregs[0x48], rx = spiregs[0x4b];
++    uint8_t *f = spiregs + 0x80;
++    uint8_t *fl = smnfile_data;
++    size_t fs = smnfile_size;
++    static int spi_erase_al;
++    static bool spi_wel;       /* Lenovo waits for WEL after 0x06 */
++    int al = (op == 0x13 || op == 0x0c || op == 0x12 || op == 0x21 || op == 0xdc || spi_4byte) ? 4 : 3;
++    bool wr = false;
++    if (op == 0x20 || op == 0x52 || op == 0xd8) {
++        /* GMKtec EVO-X2 before 1.09 sends 3 byte addresses even in 4 byte mode */
++        al = tx >= 4 ? 4 : 3; spi_erase_al = al; wr = true;
++    } else if (op == 0x02) {
++        if (spi_erase_al) {
++            al = spi_erase_al;   /* TX holds address and data, so the length is known from the preceding erase only */
++        }
++        wr = true;
++    }
++    uint32_t addr = 0;
++    for (int i = 0; i < al && i < tx; i++) {
++        addr = (addr << 8) | f[i];
++    }
++    if (al == 3 && fs > 0x1000000 && !wr) {
++        addr += fs - 0x1000000;   /* 3 byte reads see the upper 16 MB, like the window at 0xFF000000 */
++    }
++    uint8_t *out = f + tx;
++    int maxrx = 0x48 - tx;
++    if (rx > maxrx) {
++        rx = maxrx;
++    }
++    switch (op) {
++    case 0x9f: { static const uint8_t id[] = { 0xef, 0x40, 0x19 }; for (int i = 0; i < rx; i++) out[i] = i < 3 ? id[i] : 0; break; }
++    case 0x90: { static const uint8_t id[] = { 0xef, 0x18 }; for (int i = 0; i < rx; i++) out[i] = id[i & 1]; break; }
++    case 0x05: memset(out, 0, rx); if (rx) out[0] = spi_wel ? 0x02 : 0; break;
++    case 0x35: case 0x15: case 0x70: memset(out, 0, rx); break;
++    case 0x06: spi_wel = true; break;
++    case 0x04: case 0x01: spi_wel = false; break;
++    case 0xb7: spi_4byte = true; break;
++    case 0xe9: spi_4byte = false; break;
++    case 0x03: case 0x13: case 0x0b: case 0x0c: case 0x3b: case 0x6b: case 0xbb: case 0xeb:
++        if (op != 0x03 && op != 0x13) {
++            /* fast read: the dummy byte is counted in TX */
++        }
++        for (int i = 0; i < rx; i++) out[i] = (fl && addr + i < fs) ? fl[addr + i] : 0xff;
++        break;
++    case 0x02: case 0x12:
++        for (int i = al; i < tx && fl; i++) if (addr + (i - al) < fs) fl[addr + (i - al)] &= f[i];
++        break;
++    case 0x20: case 0x21: if (fl && addr < fs) memset(fl + (addr & ~0xfffu), 0xff, MIN(0x1000, fs - (addr & ~0xfffu))); break;
++    case 0x52: if (fl && addr < fs) memset(fl + (addr & ~0x7fffu), 0xff, MIN(0x8000, fs - (addr & ~0x7fffu))); break;
++    case 0xd8: case 0xdc: if (fl && addr < fs) memset(fl + (addr & ~0xffffu), 0xff, MIN(0x10000, fs - (addr & ~0xffffu))); break;
++    case 0x5a: memset(out, 0xff, rx); break;
++    default: break;
++    }
++    if (op == 0x02 || op == 0x12 || op == 0x20 || op == 0x21 || op == 0x52 || op == 0xd8 || op == 0xdc) {
++        flash_mark_dirty();
++        spi_wel = false;
++    }
++    if (logf) {
++        fprintf(logf, "spi op %#x tx %d rx %d addr %#x\n", op, tx, rx, addr);
++        fflush(logf);
++    }
++}
++
++static uint64_t rd_unlocked(void *opaque, hwaddr off, unsigned size)
++{
++    StrixRange *r = opaque;
++    if (r->io == 12) {
++        off = r->base + off - ec_port;
++        if (off == 0) {
++            ec_obf = 0;
++            return ec_out;
++        }
++        return off == 4 ? (ec_obf ? 1 : 0) | (ec_state ? 8 : 0) : 0xff;
++    }
++    if (r->io == 16) {
++        uint8_t *obf = &ecs_obf[r->bar];
++        if (r->smnbase) {
++            return *obf ? (*obf)--, 1 : 0;
++        }
++        *obf = 0;
++        return 0;
++    }
++    if (r->io == 17) {
++        uint64_t v17 = off == 0xff ? iopaged_page : iopaged_mem[(iopaged_page << 8) | off];
++        logacc(SP_IO, "Rpg", (iopaged_page << 8) | off, v17, true);
++        return v17;
++    }
++    if (r->io == 15) {
++        uint64_t v15 = off == 0 ? idxport_idx : idxport_idx == idxport_cmd ? 0 : idxport_mem[idxport_idx];
++        logacc(SP_IO, "Ridx", (r->base << 8) | idxport_idx, v15, true);
++        return v15;
++    }
++    if (r->io == 14) {
++        uint64_t v14 = off == 0 ? cmoshi_idx : cmoshi_mem[cmoshi_idx & 0x7f];
++        logacc(SP_IO, "Rcmos", 0x7300 | (cmoshi_idx & 0x7f), v14, true);
++        return off == 0 ? cmoshi_idx : v14;
++    }
++    if (r->io == 13) {
++        uint64_t v13 = 0;
++        for (unsigned i = 0; i < size && off + i < sizeof smb_regs; i++) {
++            v13 |= (uint64_t)(off + i < 2 ? smb_regs[off + i] & ~1u : smb_regs[off + i]) << (8 * i);
++        }
++        return v13;
++    }
++    if (r->io == 11) {
++        uint64_t v11 = 0, a11 = r->base + off;
++        get(SP_IO, a11 & ~3ULL, &v11);
++        return (v11 >> ((a11 & 3) * 8)) & 0xff;
++    }
++    if (r->io == 5) {
++        uint32_t a5 = r->smnbase + off, v5 = strix_smn_read(a5 & ~3u);
++        return (v5 >> ((a5 & 3) * 8)) & (size == 4 ? 0xffffffffu : ((1u << (size * 8)) - 1));
++    }
++    if (r->io == 9) {
++        StrixBar *b = &bars[r->bar];
++        uint64_t v9 = 0;
++        for (unsigned i = 0; i < size && off + i < b->size; i++) v9 |= (uint64_t)b->buf[off + i] << (8 * i);
++        return v9;
++    }
++    if (r->io == 8) {
++        uint64_t v8 = 0;
++        for (unsigned i = 0; i < size && off + i < 0x100; i++) v8 |= (uint64_t)spiregs[off + i] << (8 * i);
++        static int spilogr = -1;
++        if (spilogr < 0) {
++            spilogr = getenv("STRIX_SPILOG") ? 20000 : 0;
++        }
++        if (spilogr > 0 && logf && current_cpu && (X86_CPU(current_cpu)->env.hflags & HF_SMM_MASK)) {
++            spilogr--;
++            fprintf(logf, "spi R%u +%#x -> %#" PRIx64 " cpu%d SMM=1\n", size * 8, (unsigned)off, v8, current_cpu->cpu_index);
++        }
++        return v8;
++    }
++    if (r->io == 7) {   /* ZBook Ultra G3a tests the UART in loopback */
++        uart_chr_init();
++        uint8_t msr = (uart_mcr & 0x10) ? (uint8_t)(((uart_mcr & 0x2) << 3) | ((uart_mcr & 0x1) << 5) | ((uart_mcr & 0x4) << 4) | ((uart_mcr & 0x8) << 4)) : 0xb0;
++        uint64_t uv = off == 0x14 ? 0x60 | (uart_rx_head != uart_rx_tail) : off == 0x18 ? msr : off == 0x0c ? uart_lcr : off == 0x10 ? uart_mcr : off == 0x1c ? uart_scr : 0;
++        if (off == 0 && !(uart_lcr & 0x80) && uart_rx_head != uart_rx_tail) {
++            uv = uart_rx[uart_rx_tail++ % sizeof(uart_rx)];
++        }
++        logacc(SP_MMIO, "Ruart", r->base + off, uv, true);
++        return uv;
++    }
++    if (r->io == 2) {
++        return pci_rd(off >> 12, off & 0xfff, size);
++    }
++    if (r->io == 3) {
++        if (off < 4) {
++            return (cf8 >> (off * 8)) & ((1ULL << (size * 8)) - 1);
++        }
++        if (!(cf8 & 0x80000000u)) {
++            return (1ULL << (size * 8)) - 1;
++        }
++        return pci_rd((cf8 >> 8) & 0xffff, ((cf8 & 0xfc) | ((cf8 >> 16) & 0xf00)) + (off - 4), size);
++    }
++    int sp = r->io ? SP_IO : SP_MMIO;
++    uint64_t a = r->base + off, w = a & ~3ULL, v = 0;
++    bool known = get(sp, w, &v);
++    uint64_t res = (v >> ((a & 3) * 8)) & (size == 4 ? 0xffffffffULL : ((1ULL << (size * 8)) - 1));
++    logacc(sp, size == 4 ? "R" : size == 2 ? "R16" : "R8", a, res, known);
++    return res;
++}
++
++static void wr_unlocked(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    StrixRange *r = opaque;
++    if (r->io == 16) {
++        ecs_obf[r->bar] = 16;
++        logacc(SP_IO, r->smnbase ? "Wecscmd" : "Wecsdata", r->base, val & 0xff, true);
++        return;
++    }
++    if (r->io == 17) {
++        if (off == 0xff) {
++            iopaged_page = val;
++        } else {
++            uint16_t pr = (iopaged_page << 8) | off;
++            iopaged_mem[pr] = pr == 0x1300 ? (val & ~1u) : pr == 0x02fe ? (val | 4u) : val;
++            if (pr == 0x1300 && (val & 1)) {   /* zeros instead of an echo, or HP polls the USB PD controller 1000 times */
++                memset(iopaged_mem + 0x1305, 0, 0x40);
++            }
++            logacc(SP_IO, "Wpg", (iopaged_page << 8) | off, val & 0xff, true);
++        }
++        return;
++    }
++    if (r->io == 15) {
++        if (off == 0) {
++            idxport_idx = val;
++        } else {
++            idxport_mem[idxport_idx] = val;
++            logacc(SP_IO, "Widx", (r->base << 8) | idxport_idx, val & 0xff, true);
++        }
++        return;
++    }
++    if (r->io == 14) {
++        if (off == 0) {
++            cmoshi_idx = val;
++        } else {
++            cmoshi_mem[cmoshi_idx & 0x7f] = val;
++            logacc(SP_IO, "Wcmos", 0x7300 | (cmoshi_idx & 0x7f), val & 0xff, true);
++        }
++        return;
++    }
++    if (r->io == 12) {
++        off = r->base + off - ec_port;
++        val &= 0xff;
++        if (off == 4) {
++            ec_state = 0;
++            if (logf && ec_cmds++ < 64) {
++                fprintf(logf, "ec cmd %#x RIP %#" PRIx64 "\n", (unsigned)val,
++                        current_cpu ? (uint64_t)X86_CPU(current_cpu)->env.eip : 0);
++            }
++            switch (val) {
++            case 0x80: ec_state = 1; break;
++            case 0x81: ec_state = 2; break;
++            case 0x82: ec_out = 0x90; ec_obf = 1; break;
++            case 0x83: break;
++            case 0x84: ec_out = 0; ec_obf = 1; break;
++            default: ec_out = 0; ec_obf = 1; break;
++            }
++        } else if (off == 0) {
++            if (ec_state == 1) {
++                ec_out = ec_ram[val];
++                if (ec_mem) {
++                    address_space_read(&address_space_memory, ec_mem + val, MEMTXATTRS_UNSPECIFIED, &ec_out, 1);
++                }
++                ec_obf = 1; ec_state = 0;
++                if (logf && ec_cmds < 64) {
++                    fprintf(logf, "ec rd %#x -> %#x\n", (unsigned)val, ec_out);
++                }
++            } else if (ec_state == 2) {
++                ec_addr = val; ec_state = 3;
++            } else if (ec_state == 3) {
++                ec_ram[ec_addr] = val; ec_state = 0;
++                if (ec_mem) {
++                    uint8_t b = val;
++                    address_space_write(&address_space_memory, ec_mem + ec_addr, MEMTXATTRS_UNSPECIFIED, &b, 1);
++                }
++            }
++        }
++        return;
++    }
++    if (r->io == 13) {
++        for (unsigned i = 0; i < size && off + i < sizeof smb_regs; i++) {
++            uint8_t b = val >> (8 * i);
++            if (off + i < 2) {
++                smb_regs[off + i] &= ~b;
++            } else {
++                smb_regs[off + i] = b;
++                if (off + i == 2 && (b & 0x40)) {
++                    smb_regs[0] |= 0x04;
++                    if (logf && smb_starts++ < 32) {
++                        fprintf(logf, "smbus start: address %#x command %#x control %#x -> no device\n", smb_regs[4], smb_regs[3], b);
++                        fflush(logf);
++                    }
++                }
++            }
++        }
++        return;
++    }
++    if (r->io == 5) {
++        if (size == 4) {
++            strix_smn_write(r->smnbase + off, val);
++        }
++        return;
++    }
++    if (r->io == 11) {
++        uint64_t w11 = r->base + off;
++        put(SP_IO, w11 & ~3ULL, (val & 0xff) << ((w11 & 3) * 8));
++        logacc(SP_IO, "W", w11, val, true);
++        if (off == 0) {
++            if (smistat_addr) {
++                uint64_t sv = 0;
++                get(SP_MMIO, smistat_addr & ~3ULL, &sv);
++                put(SP_MMIO, smistat_addr & ~3ULL, sv | smistat_bit);
++            }
++            /* Real cores enter SMM together, emulated ones may be late on a busy host, and the SMM supervisor does not wait for them: they
++               skip its setup and crash later. Stop the clocks until everybody is in */
++            if (!smi_ticks_stopped && !getenv("STRIX_SMI_NOFREEZE")) {
++                cpu_disable_ticks();
++                smi_ticks_stopped = true;
++            }
++            strix_before_smi();
++            CPUState *cs;
++            CPU_FOREACH(cs) {
++                if (cs != current_cpu) {
++                    cpu_interrupt(cs, CPU_INTERRUPT_SMI);
++                }
++            }
++            smi_self_pending = current_cpu;
++        }
++        return;
++    }
++    if (r->io == 10) {
++        if (val & 0x4) {
++            apcb_flush();
++            if (logf && current_cpu) {
++                CPUX86State *env = &X86_CPU(current_cpu)->env;
++                uint64_t st[6] = { 0 };
++                address_space_read(&address_space_memory, env->regs[R_ESP], MEMTXATTRS_UNSPECIFIED, st, sizeof st);
++                fprintf(logf, "RESETPORT %#x <- %#x: cpu %d RIP %#" PRIx64 " RSP %#" PRIx64 " stack %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " %#" PRIx64 "\n",
++                        (unsigned)r->base, (unsigned)val, current_cpu->cpu_index, (uint64_t)env->eip, (uint64_t)env->regs[R_ESP], st[0], st[1], st[2], st[3], st[4], st[5]);
++                fflush(logf);
++            }
++            const char *pr = getenv("STRIX_PAUSE_ON_RESET");
++            uint64_t prsp = pr ? strtoull(pr, NULL, 0) : 0;
++            if (pr && (prsp <= 1 || (current_cpu && X86_CPU(current_cpu)->env.regs[R_ESP] == prsp))) {
++                qemu_system_vmstop_request_prepare();
++                qemu_system_vmstop_request(RUN_STATE_PAUSED);
++                cpu_exit(current_cpu);
++                return;
++            }
++            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        }
++        return;
++    }
++    if (r->io == 9) {
++        StrixBar *b = &bars[r->bar];
++        for (unsigned i = 0; i < size && off + i < b->size; i++) b->buf[off + i] = val >> (8 * i);
++        if (r->bar == 0) {
++            for (int i = 0; i < nbarmirrors; i++) {
++                if (barmirrors[i].from == (off & ~3u) && barmirrors[i].to + 4 <= b->size) {
++                    memcpy(b->buf + barmirrors[i].to, b->buf + barmirrors[i].from, 4);
++                }
++            }
++        }
++        return;
++    }
++    if (r->io == 8) {
++        static int spilog = -1;
++        if (spilog < 0) {
++            spilog = getenv("STRIX_SPILOG") ? 20000 : 0;
++        }
++        if (spilog > 0 && logf && (!strcmp(getenv("STRIX_SPILOG"), "all") ||
++                                   (current_cpu && (X86_CPU(current_cpu)->env.hflags & HF_SMM_MASK)))) {
++            spilog--;
++            fprintf(logf, "spi W%u +%#x <- %#" PRIx64 " cpu%d SMM=%d\n", size * 8, (unsigned)off, val,
++                    current_cpu ? current_cpu->cpu_index : -1,
++                    current_cpu ? !!(X86_CPU(current_cpu)->env.hflags & HF_SMM_MASK) : -1);
++        }
++        for (unsigned i = 0; i < size && off + i < 0x100; i++) {
++            uint8_t b = val >> (8 * i);
++            if (off + i == 2) {   /* bit 19 is write 1 to clear, bits 22 and 23 can only be cleared */
++                b = (b & 0x37) | (b & spiregs[2] & 0xc0);
++            } else if (off + i == 3) {
++                b &= 0x7f;
++            }
++            spiregs[off + i] = b;
++        }
++        if (off <= 0x47 && off + size > 0x47 && (spiregs[0x47] & 0x80)) {
++            spi_exec();
++            spiregs[0x47] &= 0x7f;
++        }
++        return;
++    }
++    if (r->io == 7) {
++        logacc(SP_MMIO, "Wuart", r->base + off, val, true);
++        if (off == 0x0c) {
++            uart_lcr = val;
++        } else if (off == 0x10) {
++            uart_mcr = val;
++        } else if (off == 0x1c) {
++            uart_scr = val;
++        } else if (off == 0 && !(uart_lcr & 0x80)) {
++            uint8_t b = val;
++            uart_chr_init();
++            if (uart_chr_state > 0) {
++                qemu_chr_fe_write_all(&uart_chr, &b, 1);
++            }
++            if (uartf) {
++                fputc(b, uartf);
++                fflush(uartf);
++            }
++        }
++        return;
++    }
++    if (r->io == 4 || r->io == 6) {
++        return;
++    }
++    if (r->io == 2) {
++        pci_wr(off >> 12, off & 0xfff, val, size);
++        return;
++    }
++    if (r->io == 3) {
++        if (off < 4) {
++            if (size == 4) {
++                cf8 = val;
++            }
++            return;
++        }
++        if (cf8 & 0x80000000u) {
++            pci_wr((cf8 >> 8) & 0xffff, ((cf8 & 0xfc) | ((cf8 >> 16) & 0xf00)) + (off - 4), val, size);
++        }
++        return;
++    }
++    int sp = r->io ? SP_IO : SP_MMIO;
++    uint64_t a = r->base + off, w = a & ~3ULL, v = 0;
++    get(sp, w, &v);
++    unsigned sh = (a & 3) * 8;
++    uint64_t m = (size == 4 ? 0xffffffffULL : ((1ULL << (size * 8)) - 1)) << sh;
++    bool isw1c = false;
++    for (int i = 0; sp == SP_MMIO && i < nw1c; i++) {
++        if (a >= w1cs[i].base && a < w1cs[i].base + w1cs[i].size) {
++            isw1c = true;
++        }
++    }
++    if (isw1c) {
++        v &= ~((val << sh) & m);
++    } else {
++        v = (v & ~m) | ((val << sh) & m);
++    }
++    for (int i = 0; sp == SP_MMIO && i < nmmioreplies; i++) {
++        if (mmioreplies[i].addr == a && val == mmioreplies[i].from) {
++            v = (v & ~m) | ((mmioreplies[i].to << sh) & m);
++            if (mmioreplies[i].addr2) {
++                put(sp, mmioreplies[i].addr2 & ~3ULL, mmioreplies[i].val2);
++            }
++        }
++    }
++    put(sp, w, v);
++    for (int i = 0; i < nmirrors; i++) {
++        if (mirrors[i].from == w) {
++            put(sp, mirrors[i].to, v);
++        }
++    }
++    logacc(sp, size == 4 ? "W" : size == 2 ? "W16" : "W8", a, val, true);
++}
++
++static uint64_t rd(void *opaque, hwaddr off, unsigned size)
++{
++    StrixRange *r = opaque;
++    if (r->io == 4 || r->io == 6) {
++        if (current_cpu) {
++            strix_waiting();   /* AMI delays read the timer in a loop without pause */
++        }
++        uint64_t t = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 3579545, NANOSECONDS_PER_SECOND);
++        return extract64(t >> (off * 8), 0, size * 8);
++    }
++    g_rec_mutex_lock(&stub_lock);
++    uint64_t v = rd_unlocked(opaque, off, size);
++    g_rec_mutex_unlock(&stub_lock);
++    return v;
++}
++static void wr(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    g_rec_mutex_lock(&stub_lock);
++    wr_unlocked(opaque, off, val, size);
++    CPUState *self = smi_self_pending;
++    smi_self_pending = NULL;
++    g_rec_mutex_unlock(&stub_lock);
++    if (self && strix_shared_thread()) {
++        if (smi_ticks_stopped) {
++            qatomic_set(&smi_unfreeze_cpu, self->cpu_index);
++        }
++        cpu_interrupt(self, CPU_INTERRUPT_SMI);
++    } else if (self) {
++        bool locked = bql_locked();
++        if (locked) {
++            bql_unlock();
++        }
++        int64_t t0 = qemu_clock_get_ms(QEMU_CLOCK_REALTIME), left = 0;
++        do {
++            CPUState *cs;
++            left = 0;
++            CPU_FOREACH(cs) {
++                if (cs != self && !(X86_CPU(cs)->env.hflags & HF_SMM_MASK)) {
++                    left++;
++                }
++            }
++            if (left) {
++                g_usleep(50);
++            }
++        } while (left && qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - t0 < 2000);
++        if (locked) {
++            bql_lock();
++        }
++        if (smi_ticks_stopped) {
++            if (X86_CPU(self)->env.hflags & HF_SMM_MASK) {
++                cpu_enable_ticks();
++                smi_ticks_stopped = false;
++            } else {
++                qatomic_set(&smi_unfreeze_cpu, self->cpu_index);
++            }
++        }
++        if (logf) {
++            fprintf(logf, "SMI: t=%" PRId64 " us from cpu%d (SMM=%d), others entered SMM in %" PRId64 " ms, missing %" PRId64 "\n", qemu_clock_get_us(QEMU_CLOCK_REALTIME), self->cpu_index, !!(X86_CPU(self)->env.hflags & HF_SMM_MASK), qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - t0, left);
++        }
++        cpu_interrupt(self, CPU_INTERRUPT_SMI);
++    }
++}
++
++/* The SMM supervisor waits for other cores 5 ms by TSC, too little under TCG: slow TSC down until all cores are in SMM. Not longer,
++   HP makes real delays by TSC inside */
++static QemuSpin smm_tsc_lock;
++static QemuSeqLock smm_tsc_seq;   /* all cores poll TSC at once, readers must not take the lock */
++static int smm_tsc_cpus;
++static int64_t smm_tsc_since, smm_tsc_acc;
++static bool smm_gathering(void)
++{
++    return smm_tsc_cpus > 0 && smm_tsc_cpus < (int)current_machine->smp.cpus;
++}
++static void smm_tsc_change(int d)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    seqlock_write_lock(&smm_tsc_seq, &smm_tsc_lock);
++    if (smm_gathering()) {
++        smm_tsc_acc += now - smm_tsc_since;
++    }
++    smm_tsc_cpus = d ? MAX(0, smm_tsc_cpus + d) : 0;   /* a machine reset leaves SMM without RSM */
++    smm_tsc_since = now;
++    seqlock_write_unlock(&smm_tsc_seq, &smm_tsc_lock);
++}
++int64_t strix_tsc_ns(int64_t now)
++{
++    static int64_t div = -1;
++    if (div < 0) {
++        div = getenv("STRIX_SMM_TSC_DIV") ? MAX(1, atoll(getenv("STRIX_SMM_TSC_DIV"))) : 50;
++    }
++    int64_t in;
++    unsigned start;
++    do {
++        start = seqlock_read_begin(&smm_tsc_seq);
++        in = smm_tsc_acc + (smm_gathering() ? now - smm_tsc_since : 0);
++    } while (seqlock_read_retry(&smm_tsc_seq, start));
++    return now - in + in / div;
++}
++/* Firmware spends most of its time in delays and timeouts. While the boot core only waits and the others have nothing to do, guest time runs
++   STRIX_WARP times faster. A core that was given work but has not woken up yet counts as busy, or the wait for it would time out */
++static struct { int64_t paused; uint64_t *word, value; bool spinning; } waiting[256];
++static bool core_idle(CPUState *cs, int64_t now)
++{
++    uint32_t wake = CPU_INTERRUPT_SIPI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_NMI;
++    if (!cs->halted) {
++        wake |= CPU_INTERRUPT_INIT;
++    }
++    if (cpu_env(cs)->eflags & IF_MASK) {
++        wake |= CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL;
++    }
++    if ((qatomic_read(&cs->interrupt_request) & wake) || !QSIMPLEQ_EMPTY_ATOMIC(&cs->work_list)) {
++        return false;
++    }
++    uint64_t *word = qatomic_read(&waiting[cs->cpu_index].word);
++    if (word) {
++        return qatomic_read(word) == waiting[cs->cpu_index].value;
++    }
++    return cs->halted || qatomic_read(&waiting[cs->cpu_index].spinning) || now - qatomic_read(&waiting[cs->cpu_index].paused) < SCALE_MS;
++}
++void strix_spin_begin(void)
++{
++    qatomic_set(&waiting[current_cpu->cpu_index].spinning, true);
++}
++void strix_spin_end(void)
++{
++    qatomic_set(&waiting[current_cpu->cpu_index].paused, get_clock());
++    qatomic_set(&waiting[current_cpu->cpu_index].spinning, false);
++}
++/* All cores but the boot one share a thread (tcg-accel-ops-mttcg.c). A core that waits names the word it waits for, and the thread
++   checks the words instead of running the cores */
++bool strix_shared_thread(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("STRIX_REGS") && qemu_tcg_mttcg_enabled();
++    }
++    return on && (!current_cpu || current_cpu->cpu_index);
++}
++static struct { bool on; int64_t until; } parked[256];
++void strix_park(uint64_t *word, int64_t max_ns)
++{
++    int i = current_cpu->cpu_index;
++    if (i >= 256) {
++        return;
++    }
++    if (word) {
++        strix_mwait_begin(word);
++    } else {
++        strix_spin_begin();
++    }
++    parked[i].until = get_clock() + max_ns;
++    parked[i].on = true;
++}
++bool strix_parked(int i, int64_t now)
++{
++    if (i >= 256 || !parked[i].on) {
++        return false;
++    }
++    uint64_t *word = waiting[i].word;
++    return now < parked[i].until && (!word || qatomic_read(word) == waiting[i].value);
++}
++void strix_unpark(int i)
++{
++    if (i < 256 && parked[i].on) {
++        parked[i].on = false;
++        qatomic_set(&waiting[i].word, NULL);
++        qatomic_set(&waiting[i].paused, get_clock());
++        qatomic_set(&waiting[i].spinning, false);
++    }
++}
++static GMutex nap_lock;
++static GCond nap_cond;
++static bool napping;
++void strix_nap(int us)
++{
++    int64_t until = g_get_monotonic_time() + us;
++    g_mutex_lock(&nap_lock);
++    qatomic_set(&napping, true);
++    while (napping && g_cond_wait_until(&nap_cond, &nap_lock, until)) {
++    }
++    qatomic_set(&napping, false);
++    g_mutex_unlock(&nap_lock);
++}
++void strix_nap_end(void)
++{
++    if (qatomic_read(&napping)) {
++        g_mutex_lock(&nap_lock);
++        napping = false;
++        g_cond_signal(&nap_cond);
++        g_mutex_unlock(&nap_lock);
++    }
++}
++void strix_mwait_begin(uint64_t *word)
++{
++    waiting[current_cpu->cpu_index].value = qatomic_read(word);
++    qatomic_set(&waiting[current_cpu->cpu_index].word, word);
++}
++bool strix_mwait_written(void)
++{
++    int i = current_cpu->cpu_index;
++    return qatomic_read(waiting[i].word) != waiting[i].value;
++}
++void strix_mwait_end(void)
++{
++    qatomic_set(&waiting[current_cpu->cpu_index].word, NULL);
++}
++void strix_waiting(void)
++{
++    static int warp = -1;
++    static int64_t idle_since, owed;
++    if (warp < 0) {
++        warp = !getenv("STRIX_REGS") ? 1 : getenv("STRIX_WARP") ? atoi(getenv("STRIX_WARP")) : 30;
++    }
++    int me = current_cpu->cpu_index;
++    if (warp <= 1 || me >= 256) {
++        return;
++    }
++    static int64_t boot_core_paused;
++    int64_t now = get_clock(), last = boot_core_paused;
++    qatomic_set(&waiting[me].paused, now);
++    if (me) {
++        return;
++    }
++    boot_core_paused = now;
++    strix_nap_end();   /* the boot core waits: it may have just given work to the others */
++    static int64_t checked;
++    CPUState *cs;
++    if (idle_since && now - checked < 20 * SCALE_US && now - last < 20 * SCALE_US) {
++        owed += now - idle_since > SCALE_MS / 5 ? (now - last) * (warp - 1) : 0;
++        return;
++    }
++    checked = now;
++    CPU_FOREACH(cs) {
++        if (cs != current_cpu && !core_idle(cs, now)) {
++            idle_since = owed = 0;
++            return;
++        }
++    }
++    if (!idle_since || now - last > SCALE_MS / 2) {
++        idle_since = now;
++        return;
++    }
++    if (now - idle_since < SCALE_MS / 5) {
++        return;
++    }
++    owed += (now - last) * (warp - 1);
++    if (owed >= SCALE_MS / 5) {
++        strix_advance_clock(owed);
++        owed = 0;
++    }
++}
++
++void strix_smm_left(int cpu_index)
++{
++    smm_tsc_change(-1);
++}
++
++void strix_smm_entered(int cpu_index)
++{
++    smm_tsc_change(1);
++    if (qatomic_read(&smi_unfreeze_cpu) == cpu_index && qatomic_cmpxchg(&smi_unfreeze_cpu, cpu_index, -1) == cpu_index) {
++        cpu_enable_ticks();
++        smi_ticks_stopped = false;
++    }
++}
++
++static const MemoryRegionOps ops = {
++    .read = rd, .write = wr, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++
++/* The firmware updates APCB in RAM and resets, on real hardware SMM writes it to flash in time. Do it here */
++static bool apcb_hdr(const uint8_t *p, uint32_t *size, uint32_t *inst)
++{
++    if (memcmp(p, "APCB", 4) || p[4] != 0x80 || p[5] || p[6] != 0x30 || p[7]) {
++        return false;
++    }
++    *size = ldl_le_p(p + 8);
++    *inst = ldl_le_p(p + 12);
++    return *size >= 0x80 && *size < 0x10000;
++}
++static bool apcb_sum_ok(const uint8_t *p, uint32_t size)
++{
++    uint8_t s = 0;
++    for (uint32_t i = 0; i < size; i++) {
++        s += p[i];
++    }
++    return s == 0;
++}
++/* a new block updates an old one only if it has all of its groups */
++static bool apcb_groups_in(const uint8_t *f, uint32_t fsize, const uint8_t *q, uint32_t qsize)
++{
++    bool any = false;
++    for (uint32_t o = 0x80; o + 0x10 <= fsize; ) {
++        uint32_t gsz = ldl_le_p(f + o + 12);
++        bool found = false;
++        for (uint32_t p = 0x80; p + 0x10 <= qsize; ) {
++            uint32_t qsz = ldl_le_p(q + p + 12);
++            if (!memcmp(q + p, f + o, 4)) {
++                found = true;
++                break;
++            }
++            if (qsz < 0x10) {
++                break;
++            }
++            p += qsz;
++        }
++        if (!found) {
++            return false;
++        }
++        any = true;
++        if (gsz < 0x10) {
++            break;
++        }
++        o += gsz;
++    }
++    return any;
++}
++typedef struct { const uint8_t *p; uint32_t size, inst; } ApcbBlock;
++static int apcb_find(ApcbBlock *found, int max)
++{
++    static const char sig[4] = "APCB";
++    size_t page = qemu_real_host_page_size();
++    uint32_t want = ldl_he_p(sig);
++    int n = 0;
++    hwaddr len = 0x80000000 - 0x100000;
++    uint8_t *m = address_space_map(&address_space_memory, 0x100000, &len, false, MEMTXATTRS_UNSPECIFIED);
++    if (!m) {
++        return 0;
++    }
++    uint8_t *start = QEMU_ALIGN_PTR_UP(m, page);
++    size_t pages = (m + len - start) / page;
++    g_autofree unsigned char *resident = g_malloc0(pages);
++    if (mincore(start, pages * page, (void *)resident)) {
++        memset(resident, 1, pages);
++    }
++    for (size_t k = 0; k < pages; k++) {
++        if (!(resident[k] & 0x7f)) {   /* macOS sets 0x80 on any anonymous page */
++            continue;
++        }
++        const uint32_t *w = (const uint32_t *)(start + k * page);
++        for (size_t o = 0; o < page / 4; o++) {
++            const uint8_t *q = (const uint8_t *)(w + o);
++            ApcbBlock b = { .p = q };
++            if (w[o] == want && n < max && q + 0x80 <= m + len && apcb_hdr(q, &b.size, &b.inst) && q + b.size <= m + len &&
++                apcb_sum_ok(q, b.size)) {
++                found[n++] = b;
++            }
++        }
++    }
++    address_space_unmap(&address_space_memory, m, len, false, 0);
++    return n;
++}
++static void apcb_flush(void)
++{
++    if (!apcbflush_on || !smnfile_data) {
++        return;
++    }
++    g_autofree ApcbBlock *ram = g_new(ApcbBlock, 1024);
++    int nram = -1;
++    for (size_t fo = 0; fo + 0x80 <= smnfile_size; fo += 0x100) {
++        uint32_t fsize, finst;
++        uint8_t *f = smnfile_data + fo;
++        if (!apcb_hdr(f, &fsize, &finst) || fo + fsize > smnfile_size || !apcb_sum_ok(f, fsize)) {
++            continue;
++        }
++        if (nram < 0) {
++            nram = apcb_find(ram, 1024);
++        }
++        uint32_t room = fsize;
++        while (fo + room < smnfile_size && room < 0x4000 && f[room] == 0xff) {
++            room++;
++        }
++        ApcbBlock best = { .inst = finst };
++        for (int k = 0; k < nram; k++) {
++            ApcbBlock b = ram[k];
++            if (b.inst > best.inst && b.size <= room && !memcmp(b.p + 0x14, f + 0x14, 0x80 - 0x14) &&
++                apcb_groups_in(f, fsize, b.p, b.size)) {
++                best = b;
++            }
++        }
++        if (best.p) {
++            if (best.size < fsize) {
++                memset(f + best.size, 0xff, fsize - best.size);
++            }
++            memcpy(f, best.p, best.size);
++            flash_mark_dirty();
++            if (logf) {
++                fprintf(logf, "apcbflush: flash %#zx - instance %#x -> %#x, %#x bytes\n", fo, finst, best.inst, best.size);
++                fflush(logf);
++            }
++        }
++    }
++}
++
++static int smi_scans;
++static bool mempatch_scan(bool smram)
++{
++    bool left = false;
++    for (int i = 0; i < nmempatches; i++) {
++        StrixMemPatch *mp = &mempatches[i];
++        if (mp->done || (smram && mp->start != 0x7b000000)) {
++            continue;
++        }
++        left = true;
++        hwaddr len = mp->size;
++        uint8_t *m = address_space_map(&address_space_memory, mp->start, &len, false, MEMTXATTRS_UNSPECIFIED);
++        if (!m) {
++            continue;
++        }
++        int hits = 0;
++        uint8_t first = mp->from[0];
++        for (hwaddr o = 0; o + mp->len <= len; o++) {
++            uint8_t *q = memchr(m + o, first, len - o - mp->len + 1);
++            if (!q) {
++                break;
++            }
++            o = q - m;
++            int k = 1;
++            while (k < mp->len && (!mp->fmask[k] || q[k] == mp->from[k])) {
++                k++;
++            }
++            if (k == mp->len) {
++                for (k = 0; k < mp->len; k++) {
++                    if (mp->tmask[k]) {
++                        uint8_t b = mp->to[k];
++                        address_space_write(&address_space_memory, mp->start + o + k, MEMTXATTRS_UNSPECIFIED, &b, 1);
++                    }
++                }
++                if (logf) {
++                    fprintf(logf, "mempatch %d: %#" PRIx64 "\n", i, (uint64_t)(mp->start + o));
++                    fflush(logf);
++                }
++                hits++;
++            }
++        }
++        address_space_unmap(&address_space_memory, m, len, false, 0);
++        if (hits) {
++            mp->done = true;
++            if (mp->start == 0x7b000000) {
++                smi_scans = 0;
++            }
++        }
++    }
++    return left;
++}
++/* The SMM supervisor must be patched before its first SMI: cores that miss the setup are waited for forever */
++void strix_before_smi(void)
++{
++    g_rec_mutex_lock(&stub_lock);
++    if (smi_scans > 0) {
++        smi_scans--;
++        mempatch_scan(true);
++    }
++    g_rec_mutex_unlock(&stub_lock);
++}
++static void mempatch_tick(void *opaque)
++{
++    g_rec_mutex_lock(&stub_lock);
++    bool left = mempatch_scan(false);
++    g_rec_mutex_unlock(&stub_lock);
++    if (left) {
++        timer_mod(mempatch_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 300);
++    }
++}
++
++static void flash_save(void *opaque)
++{
++    if (!flashsave_on || !flash_dirty || !smnfile_data) {
++        return;
++    }
++    flash_dirty = false;
++    GError *err = NULL;
++    if (!g_file_set_contents(smnfile_path, (const char *)smnfile_data, smnfile_size, &err)) {
++        if (logf) {
++            fprintf(logf, "flashsave: cannot write %s: %s\n", smnfile_path, err->message);
++        }
++        g_error_free(err);
++    } else if (logf) {
++        fprintf(logf, "flashsave: image written to %s\n", smnfile_path);
++        fflush(logf);
++    }
++}
++
++static bool apcb_token(uint32_t id, uint32_t *val)
++{
++    for (int i = 0; i < napobuma; i++) {
++        uint32_t sz, inst;
++        if (apobuma_off[i] + 0x80 > smnfile_size) {
++            continue;
++        }
++        const uint8_t *b = smnfile_data + apobuma_off[i];
++        if (!apcb_hdr(b, &sz, &inst) || apobuma_off[i] + sz > smnfile_size) {
++            continue;
++        }
++        for (uint32_t o = 0x80; o + 8 <= sz; o += 4) {
++            if (ldl_le_p(b + o) == id) {
++                *val = ldl_le_p(b + o + 4);
++                return true;
++            }
++        }
++    }
++    return false;
++}
++static void apobuma_apply(void *opaque)
++{
++    uint32_t mode = 0, mb = 0;
++    if (!smnfile_data || !apcb_token(0x1fb35295, &mode) || mode != 1 || !apcb_token(0x37b1f8cf, &mb) || !mb || mb == 0xffffffff) {
++        return;
++    }
++    uint8_t h[16];
++    uint64_t a = apobuma_apob;
++    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, h, sizeof h);
++    if (memcmp(h, "APOB", 4)) {
++        return;
++    }
++    uint32_t total = ldl_le_p(h + 8), o = ldl_le_p(h + 12);
++    while (o + 16 <= total) {
++        uint32_t t[4];
++        address_space_read(&address_space_memory, a + o, MEMTXATTRS_UNSPECIFIED, t, sizeof t);
++        if (t[3] < 16) {
++            return;
++        }
++        if (t[0] == 9 && t[1] == 9) {
++            break;
++        }
++        o += t[3];
++    }
++    if (o + 16 > total) {
++        return;
++    }
++    uint32_t n = 0;
++    address_space_read(&address_space_memory, a + o + 0x38, MEMTXATTRS_UNSPECIFIED, &n, 4);
++    if (!n || n > 32) {
++        return;
++    }
++    struct { uint64_t base, size; uint32_t type, pad; } hl[32];
++    address_space_read(&address_space_memory, a + o + 0x40, MEMTXATTRS_UNSPECIFIED, hl, n * 24);
++    int u = -1;
++    for (uint32_t k = 0; k < n; k++) {
++        if (hl[k].type == 0) {
++            u = k;
++        }
++    }
++    uint64_t newsz = (uint64_t)mb << 20;
++    if (u < 0 || hl[u].size == newsz || newsz >= hl[u].base + hl[u].size - 0x100000000ULL) {
++        return;
++    }
++    uint64_t delta = newsz - hl[u].size, top = hl[u].base + hl[u].size, chain = hl[u].base;
++    for (bool moved = true; moved; ) {   /* holes right below move down together with UMA */
++        moved = false;
++        for (uint32_t k = 0; k < n; k++) {
++            if ((int)k != u && hl[k].base + hl[k].size == chain) {
++                chain = hl[k].base;
++                hl[k].base -= delta;
++                moved = true;
++            }
++        }
++    }
++    hl[u].base = top - newsz;
++    hl[u].size = newsz;
++    address_space_write(&address_space_memory, a + o + 0x40, MEMTXATTRS_UNSPECIFIED, hl, n * 24);
++    if (logf) {
++        fprintf(logf, "apobuma: UMA %#x MB from APCB -> APOB %#" PRIx64 ", base %#" PRIx64 "\n", mb, a, hl[u].base);
++        fflush(logf);
++    }
++}
++
++static void strix_reset(void *opaque)
++{
++    if (napobuma) {
++        if (!apobuma_timer) {
++            apobuma_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, apobuma_apply, NULL);
++        }
++        timer_mod(apobuma_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
++    }
++    if (flashsave_on && !flashsave_timer) {
++        flashsave_timer = timer_new_ms(QEMU_CLOCK_REALTIME, flash_save, NULL);
++    }
++    flash_save(NULL);
++    if (cmoshi_on && flashsave_on) {
++        if (!cmos_timer) {
++            cmos_load();
++        } else {
++            cmos_save(NULL);
++        }
++    }
++    rtc_from_host();
++    for (int i = 0; i < nmempatches; i++) {
++        mempatches[i].done = false;
++    }
++    smi_scans = 200;
++    if (nmempatches) {
++        if (!mempatch_timer) {
++            mempatch_timer = timer_new_ms(QEMU_CLOCK_REALTIME, mempatch_tick, NULL);
++        }
++        timer_mod(mempatch_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 300);
++    }
++    aprelease_next = 1;
++    spi_4byte = false;
++    smm_tsc_change(0);
++    memset(spiregs, 0, sizeof spiregs);
++    spiregs[2] = 0xc0;
++    spiregs[0x50] = 1;
++    if (logf) {
++        fprintf(logf, "=== RESET\n");
++        fflush(logf);
++    }
++}
++
++static void smnwindyn_set(uint32_t val)
++{
++    uint64_t base = val & 0xfff00000u;
++    if (smnwindyn_mapped) {
++        memory_region_del_subregion(get_system_memory(), &smnwindyn_mr);
++        smnwindyn_mapped = false;
++    }
++    for (int i = 0; i < nranges; i++) {
++        if (ranges[i].io == 5 && base >= ranges[i].base && base < ranges[i].base + ranges[i].size) {
++            return;
++        }
++    }
++    if (!(val & 1) || !base) {
++        return;
++    }
++    if (!smnwindyn_r.size) {
++        smnwindyn_r = (StrixRange){ base, 0x100000, 5, smnwindyn_smn };
++        memory_region_init_io(&smnwindyn_mr, NULL, &ops, &smnwindyn_r, "strix-pspwin", 0x100000);
++    }
++    smnwindyn_r.base = base;
++    memory_region_add_subregion_overlap(get_system_memory(), base, &smnwindyn_mr, 130);
++    smnwindyn_mapped = true;
++    if (logf) {
++        fprintf(logf, "smnwindyn: PSP window %#" PRIx64 " -> SMN %#x\n", base, smnwindyn_smn);
++        fflush(logf);
++    }
++}
++
++void strix_stub_map_mmio(void)
++{
++    init();
++    qemu_register_reset(strix_reset, NULL);
++    for (int k = 0; k < nbars; k++) {
++        StrixBar *b = &bars[k];
++        bar_ranges[k] = (StrixRange){ 0, b->size, 9, 0, k };
++        memory_region_init_io(&b->mr, NULL, &ops, &bar_ranges[k], "strix-barmem", b->size);
++    }
++    MachineState *ms = MACHINE(qdev_get_machine());
++    for (int i = 0; i < nroms; i++) {
++        if (smnfile_data && !strcmp(roms[i].path, smnfile_path) && roms[i].off + roms[i].size <= smnfile_size) {
++            MemoryRegion *mr = g_new0(MemoryRegion, 1);
++            memory_region_init_ram_ptr(mr, NULL, g_strdup_printf("strix-rom%d", i), roms[i].size, smnfile_data + roms[i].off);
++            memory_region_set_readonly(mr, true);
++            memory_region_add_subregion_overlap(get_system_memory(), roms[i].base, mr, 150);
++            continue;
++        }
++        gsize len = 0; gchar *buf = NULL;
++        if (!g_file_get_contents(roms[i].path, &buf, &len, NULL) || roms[i].off + roms[i].size > len) {
++            g_free(buf);
++            continue;
++        }
++        MemoryRegion *mr = g_new0(MemoryRegion, 1);
++        memory_region_init_ram(mr, NULL, g_strdup_printf("strix-rom%d", i), roms[i].size, &error_fatal);
++        memcpy(memory_region_get_ram_ptr(mr), buf + roms[i].off, roms[i].size);
++        g_free(buf);
++        memory_region_add_subregion_overlap(get_system_memory(), roms[i].base, mr, 150);
++    }
++    for (int i = 0; i < naliases && ms->ram; i++) {
++        MemoryRegion *mr = g_new0(MemoryRegion, 1);
++        memory_region_init_alias(mr, NULL, "strix-ramalias", ms->ram, aliases[i].off, aliases[i].size);
++        memory_region_add_subregion_overlap(get_system_memory(), aliases[i].base, mr, 200);
++    }
++    for (int i = 0; i < nranges; i++) {
++        MemoryRegion *mr = g_new0(MemoryRegion, 1);
++        bool io = ranges[i].io == 1 || ranges[i].io == 3 || ranges[i].io == 4 || ranges[i].io == 10 || ranges[i].io == 11 || ranges[i].io == 12 || ranges[i].io == 13 || ranges[i].io == 14 || ranges[i].io == 15 || ranges[i].io == 16 || ranges[i].io == 17;
++        memory_region_init_io(mr, NULL, &ops, &ranges[i], io ? "strix-io" : "strix-mmio", ranges[i].size);
++        if (ranges[i].io == 4 || ranges[i].io == 6) {
++            memory_region_enable_lockless_io(mr);
++        }
++        memory_region_add_subregion_overlap(io ? get_system_io() : get_system_memory(), ranges[i].base, mr, 100);
++    }
++}
++
++void strix_cpuid_override(uint32_t leaf, uint32_t sub, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx)
++{
++    if (!inited && !getenv("STRIX_REGS")) {
++        return;
++    }
++    if (!qatomic_load_acquire(&inited)) {
++        g_rec_mutex_lock(&stub_lock);
++        init();
++        g_rec_mutex_unlock(&stub_lock);
++    }
++    uint32_t *regs[4] = { eax, ebx, ecx, edx };
++    uint32_t q[4] = { *eax, *ebx, *ecx, *edx };
++    for (int i = 0; i < ncpuids; i++) {
++        if (cpuids[i].leaf == leaf && (cpuids[i].sub == 0xffffffff || cpuids[i].sub == sub)) {
++            *regs[cpuids[i].reg] = cpuids[i].val;
++        }
++    }
++    if (leaf == 1) {
++        *ecx &= q[2]; *edx &= q[3];
++    } else if (leaf == 7 && sub == 0) {
++        *ebx &= q[1]; *ecx &= q[2]; *edx &= q[3];
++    } else if (leaf == 0x80000001) {
++        *ecx &= q[2]; *edx &= q[3];
++    }
++    /* APIC IDs belong to each core, the snapshot is of core 0 */
++    if (leaf == 1) {
++        *ebx = (*ebx & 0x00ffffff) | (q[1] & 0xff000000);
++    } else if (leaf == 0xb || leaf == 0x1f) {
++        *edx = q[3];
++    } else if (leaf == 0x8000001e) {
++        *eax = q[0]; *ebx = (*ebx & ~0xffu) | (q[1] & 0xff); *ecx = (*ecx & ~0xffu) | (q[2] & 0xff);
++    }
++}
++
++uint32_t strix_smn_read(uint32_t addr) { g_rec_mutex_lock(&stub_lock); uint32_t v = strix_smn_read_unlocked(addr); g_rec_mutex_unlock(&stub_lock); return v; }
++void strix_smn_write(uint32_t addr, uint32_t val) { g_rec_mutex_lock(&stub_lock); strix_smn_write_unlocked(addr, val); g_rec_mutex_unlock(&stub_lock); }
++/* RdMem/WrMem bits are visible only while SYSCFG.MtrrFixDramModEn is set; MtrrLib asserts on them otherwise */
++void strix_amd_fixmtrr(uint64_t *val)
++{
++    uint64_t syscfg = 0;
++    g_rec_mutex_lock(&stub_lock);
++    bool k = get(SP_MSR, 0xc0010010, &syscfg);
++    g_rec_mutex_unlock(&stub_lock);
++    if (k && !(syscfg & (1u << 19))) {
++        *val &= 0xe7e7e7e7e7e7e7e7ULL;
++    }
++}
++bool strix_msr_read(uint32_t idx, uint64_t *val) { g_rec_mutex_lock(&stub_lock); bool k = strix_msr_read_unlocked(idx, val); g_rec_mutex_unlock(&stub_lock); return k; }
++void strix_msr_write(uint32_t idx, uint64_t val) { g_rec_mutex_lock(&stub_lock); strix_msr_write_unlocked(idx, val); g_rec_mutex_unlock(&stub_lock); }
+--- a/hw/i386/x86-cpu.c
++++ b/hw/i386/x86-cpu.c
+@@ -28,13 +28,23 @@
+ 
+ #include "hw/i386/x86.h"
+ #include "target/i386/cpu.h"
++#include "qemu/timer.h"
+ #include "hw/intc/i8259.h"
+ #include "hw/core/irq.h"
+ #include "system/kvm.h"
++#include "hw/i386/strix_stub.h"
+ 
+ /* TSC handling */
+ uint64_t cpu_get_tsc(CPUX86State *env)
+ {
++    /* the firmware expects TSC at the P0 frequency, not at the host counter rate */
++    static int64_t strix_tsc_mhz = -1;
++    if (strix_tsc_mhz < 0) {
++        strix_tsc_mhz = getenv("STRIX_REGS") ? (getenv("STRIX_TSC_MHZ") ? atoll(getenv("STRIX_TSC_MHZ")) : 3000) : 0;
++    }
++    if (strix_tsc_mhz) {
++        return muldiv64(strix_tsc_ns(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)), strix_tsc_mhz, 1000);
++    }
+     return cpus_get_elapsed_ticks();
+ }
+ 
+--- a/hw/intc/apic.c
++++ b/hw/intc/apic.c
+@@ -34,6 +34,8 @@
+ #include "exec/cpu-common.h"
+ #include "qapi/error.h"
+ #include "qom/object.h"
++#include "system/cpu-timers.h"
++#include "hw/i386/strix_stub.h"
+ 
+ #define SYNC_FROM_VAPIC                 0x1
+ #define SYNC_TO_VAPIC                   0x2
+@@ -632,16 +634,82 @@
+ {
+     s->sipi_vector = vector_num;
+     cpu_interrupt(CPU(s->cpu), CPU_INTERRUPT_SIPI);
++}
++
++/* CpuMpPei waits for APs only 1 ms after INIT-SIPI: hold the clocks until they answer */
++static int strix_sipi_left;
++static bool strix_sipi_frozen;
++static QEMUTimer *strix_sipi_timer;
++static void strix_sipi_unfreeze(void *opaque)
++{
++    if (strix_sipi_frozen) {
++        strix_sipi_frozen = false;
++        strix_sipi_left = 0;
++        cpu_enable_ticks();
++    }
++}
++static void strix_sipi_sent(int waiting)
++{
++    if (waiting <= 0 || !getenv("STRIX_REGS") || getenv("STRIX_SIPI_NOFREEZE")) {
++        return;
++    }
++    if (!strix_sipi_timer) {
++        strix_sipi_timer = timer_new_ms(QEMU_CLOCK_REALTIME, strix_sipi_unfreeze, NULL);
++    }
++    if (!strix_sipi_frozen) {
++        strix_sipi_frozen = true;
++        cpu_disable_ticks();
++    }
++    strix_sipi_left = waiting;
++    timer_mod(strix_sipi_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500);
+ }
+ 
+ void apic_sipi(APICCommonState *s)
+ {
++    if (s->wait_for_sipi) {
++        static int64_t lag = -1, until;
++        if (lag < 0) {
++            lag = getenv("STRIX_SIPI_LAG_MS") ? atoll(getenv("STRIX_SIPI_LAG_MS")) : 0;
++        }
++        CPUState *cs = CPU(s->cpu);
++        if (lag && CPU_NEXT(cs) == NULL) {
++            int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++            if (!until) {
++                until = now + lag;
++            }
++            if (now < until) {
++                cpu_interrupt(cs, CPU_INTERRUPT_SIPI);
++                return;
++            }
++            until = 0;
++        }
++    }
++    if (getenv("STRIX_SIPILOG")) {
++        fprintf(stderr, "strix sipi: %" PRId64 " us core %u vector %#x %s\n", g_get_real_time(), s->initial_apic_id,
++                s->sipi_vector, s->wait_for_sipi ? "start" : "ignored (not waiting)");
++    }
+     if (!s->wait_for_sipi)
+         return;
+     cpu_x86_load_seg_cache_sipi(s->cpu, s->sipi_vector);
+     s->wait_for_sipi = 0;
++    if (strix_sipi_frozen && strix_sipi_left > 0 && --strix_sipi_left == 0) {
++        timer_mod(strix_sipi_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 5);
++    }
+ }
+ 
++/* The supervisor sends SMI to itself, then to the others. Delay its own until the next ICR write, or it enters SMM alone */
++static QEMUTimer *strix_self_smi_timer[256];
++static bool strix_self_smi_pending[256];
++static void strix_self_smi_fire(void *opaque)
++{
++    APICCommonState *s = opaque;
++    uint32_t id = s->initial_apic_id;
++    if (id < 256 && strix_self_smi_pending[id]) {
++        strix_self_smi_pending[id] = false;
++        cpu_interrupt(CPU(s->cpu), CPU_INTERRUPT_SMI);
++    }
++}
++
+ static void apic_deliver(APICCommonState *s, uint32_t dest, uint8_t dest_mode,
+                          uint8_t delivery_mode, uint8_t vector_num,
+                          uint8_t trigger_mode, uint8_t dest_shorthand)
+@@ -673,6 +741,24 @@
+         break;
+     }
+ 
++    bool strix_defer = false;
++    if (delivery_mode == APIC_DM_SMI && getenv("STRIX_REGS")) {
++        strix_before_smi();
++    }
++    if (delivery_mode == APIC_DM_SMI && getenv("STRIX_REGS") && !getenv("STRIX_SMI_SELF_NOW") &&
++        s->initial_apic_id < 256 && apic_get_bit(deliver_bitmask, s->initial_apic_id)) {
++        apic_reset_bit(deliver_bitmask, s->initial_apic_id);
++        strix_defer = true;
++    }
++    if (delivery_mode == APIC_DM_SMI && getenv("STRIX_SMIIPI")) {
++        fprintf(stderr, "apic smi: from apic %u, shorthand %u, destination %#x, mode %u, mask[0] %#x\n",
++                s->initial_apic_id, dest_shorthand, dest, dest_mode, deliver_bitmask[0]);
++    }
++    if ((delivery_mode == APIC_DM_INIT || delivery_mode == APIC_DM_SIPI) && getenv("STRIX_SIPILOG")) {
++        fprintf(stderr, "strix ipi: %" PRId64 " us from %u %s shorthand %u dest %#x vector %#x level %u mask %#x\n", g_get_real_time(),
++                s->initial_apic_id, delivery_mode == APIC_DM_INIT ? "INIT" : "SIPI", dest_shorthand, dest, vector_num,
++                (s->icr[0] >> 14) & 1, deliver_bitmask[0]);
++    }
+     switch (delivery_mode) {
+         case APIC_DM_INIT:
+             {
+@@ -687,12 +773,29 @@
+             break;
+ 
+         case APIC_DM_SIPI:
++            {
++                int strix_waiting = 0;
++                foreach_apic(apic_iter, deliver_bitmask,
++                             strix_waiting += apic_iter->wait_for_sipi ? 1 : 0);
++                strix_sipi_sent(strix_waiting);
++            }
+             foreach_apic(apic_iter, deliver_bitmask,
+                          apic_startup(apic_iter, vector_num) );
+             return;
+     }
+ 
+     apic_bus_deliver(deliver_bitmask, delivery_mode, vector_num, trigger_mode);
++    if (s->initial_apic_id < 256 && strix_self_smi_pending[s->initial_apic_id]) {
++        strix_self_smi_fire(s);
++    }
++    if (strix_defer) {
++        uint32_t id = s->initial_apic_id;
++        if (!strix_self_smi_timer[id]) {
++            strix_self_smi_timer[id] = timer_new_ns(QEMU_CLOCK_REALTIME, strix_self_smi_fire, s);
++        }
++        strix_self_smi_pending[id] = true;
++        timer_mod(strix_self_smi_timer[id], qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + SCALE_MS);
++    }
+ }
+ 
+ static bool apic_check_pic(APICCommonState *s)
+--- a/hw/intc/i8259.c
++++ b/hw/intc/i8259.c
+@@ -238,6 +238,9 @@
+     cs->elcr = 0;
+     cs->ltim = 0;
+     i8259_init_reset(cs);
++    /* before ICW1 all lines are masked, otherwise IRQ1 arrives as vector 1 (#DB) */
++    cs->imr = 0xff;
++    i8259_update_irq(cs);
+ }
+ 
+ static void i8259_base_ioport_write(void *opaque, hwaddr addr64,
+--- a/hw/pci-host/q35.c
++++ b/hw/pci-host/q35.c
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/i386/strix_stub.h"
+ #include "qemu/log.h"
+ #include "hw/i386/pc.h"
+ #include "hw/pci-host/q35.h"
+@@ -479,6 +480,14 @@
+ {
+     MCHPCIState *mch = MCH_PCI_DEVICE(d);
+ 
++    if (address == 0xB8 && len == 4) {
++        mch->strix_smn_index = val;
++        return;
++    }
++    if (address == 0xBC && len == 4) {
++        strix_smn_write(mch->strix_smn_index, val);
++        return;
++    }
+     pci_default_write_config(d, address, val, len);
+ 
+     if (ranges_overlap(address, len, MCH_HOST_BRIDGE_PAM0,
+@@ -688,6 +697,19 @@
+     DEFINE_PROP_BOOL("smbase-smram", MCHPCIState, has_smram_at_smbase, true),
+ };
+ 
++static uint32_t mch_read_config(PCIDevice *d, uint32_t address, int len)
++{
++    MCHPCIState *mch = MCH_PCI_DEVICE(d);
++    if (address >= 0xBC && address + len <= 0xC0) {
++        uint32_t v = strix_smn_read(mch->strix_smn_index);
++        return (v >> ((address - 0xBC) * 8)) & (len == 4 ? 0xffffffffu : ((1u << (len * 8)) - 1));
++    }
++    if (address == 0xB8 && len == 4) {
++        return mch->strix_smn_index;
++    }
++    return pci_default_read_config(d, address, len);
++}
++
+ static void mch_class_init(ObjectClass *klass, const void *data)
+ {
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+@@ -695,6 +717,7 @@
+ 
+     k->realize = mch_realize;
+     k->config_write = mch_write_config;
++    k->config_read = mch_read_config;
+     device_class_set_legacy_reset(dc, mch_reset);
+     device_class_set_props(dc, mch_props);
+     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
+--- a/include/hw/i386/strix_stub.h
++++ b/include/hw/i386/strix_stub.h
+@@ -0,0 +1,28 @@
++#ifndef HW_I386_STRIX_STUB_H
++#define HW_I386_STRIX_STUB_H
++#include <stdbool.h>
++#include <stdint.h>
++uint32_t strix_smn_read(uint32_t addr);
++void strix_smn_write(uint32_t addr, uint32_t val);
++bool strix_msr_read(uint32_t idx, uint64_t *val);
++void strix_amd_fixmtrr(uint64_t *val);
++void strix_msr_write(uint32_t idx, uint64_t val);
++void strix_stub_map_mmio(void);
++void strix_smm_entered(int cpu_index);
++void strix_smm_left(int cpu_index);
++void strix_waiting(void);
++void strix_before_smi(void);
++void strix_spin_begin(void);
++void strix_spin_end(void);
++bool strix_shared_thread(void);
++void strix_park(uint64_t *word, int64_t max_ns);
++bool strix_parked(int cpu_index, int64_t now);
++void strix_unpark(int cpu_index);
++void strix_nap(int us);
++void strix_nap_end(void);
++void strix_mwait_begin(uint64_t *word);
++bool strix_mwait_written(void);
++void strix_mwait_end(void);
++int64_t strix_tsc_ns(int64_t virt_ns);
++void strix_cpuid_override(uint32_t leaf, uint32_t sub, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx);
++#endif
+--- a/include/hw/pci-host/q35.h
++++ b/include/hw/pci-host/q35.h
+@@ -56,6 +56,7 @@
+     uint64_t above_4g_mem_size;
+     uint64_t pci_hole64_size;
+     uint16_t ext_tseg_mbytes;
++    uint32_t strix_smn_index;
+ };
+ 
+ struct Q35PCIHost {
+--- a/include/system/cpu-timers.h
++++ b/include/system/cpu-timers.h
+@@ -24,6 +24,8 @@
+ /* Caller must hold BQL */
+ void cpu_disable_ticks(void);
+ 
++void strix_advance_clock(int64_t ns);
++
+ /*
+  * return the time elapsed in VM between vm_start and vm_stop.
+  * cpu_get_ticks() uses units of the host CPU cycle counter.
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -100,6 +100,23 @@
+     return ti;
+ }
+ 
++void strix_advance_clock(int64_t ns)
++{
++    seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                       &timers_state.vm_clock_lock);
++    if (timers_state.cpu_ticks_enabled) {
++        timers_state.cpu_clock_offset += ns;
++    }
++    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                         &timers_state.vm_clock_lock);
++    static int64_t notified;
++    int64_t now = get_clock();
++    if (now - notified > SCALE_MS || !qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, QEMU_TIMER_ATTR_ALL)) {
++        notified = now;
++        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
++    }
++}
++
+ /*
+  * enable cpu_get_ticks()
+  * Caller must hold BQL which serves as mutex for vm_clock_seqlock.
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -66,6 +66,7 @@
+ #include "ui/console.h"
+ 
+ #include "trace.h"
++#include <execinfo.h>
+ 
+ static NotifierList exit_notifiers =
+     NOTIFIER_LIST_INITIALIZER(exit_notifiers);
+@@ -427,6 +428,12 @@
+ 
+ static int do_vm_stop(RunState state, bool send_stop)
+ {
++    if (getenv("STRIX_RESET_BT")) {
++        void *bt[24];
++        int n = backtrace(bt, 24);
++        fprintf(stderr, "=== vm_stop state=%d\n", state);
++        backtrace_symbols_fd(bt, n, 2);
++    }
+     int ret = 0;
+     RunState oldstate = runstate_get();
+ 
+@@ -868,6 +875,35 @@
+ 
+ void qemu_system_reset_request(ShutdownCause reason)
+ {
++    if (getenv("STRIX_RESET_BT")) {
++        void *bt[24];
++        int n = backtrace(bt, 24);
++        fprintf(stderr, "=== reset_request reason=%d\n", reason);
++        backtrace_symbols_fd(bt, n, 2);
++        if (current_cpu) {
++            fprintf(stderr, "cpu %d exc=%d\n", current_cpu->cpu_index, current_cpu->exception_index);
++            cpu_dump_state(current_cpu, stderr, 0);
++            if (strchr(getenv("STRIX_RESET_BT"), '/')) {
++                static int nd;
++                vaddr pc = current_cpu->cc->get_pc(current_cpu) & ~0xffffULL;
++                uint8_t *b = g_malloc0(0x10000);
++                char *fn = g_strdup_printf("%s/reset%d-cpu%d-%llx.bin", getenv("STRIX_RESET_BT"), nd++, current_cpu->cpu_index, (unsigned long long)pc);
++                cpu_memory_rw_debug(current_cpu, pc, b, 0x10000, false);
++                g_file_set_contents(fn, (char *)b, 0x10000, NULL);
++                fprintf(stderr, "dump %s\n", fn);
++                g_free(fn);
++                if (getenv("STRIX_RESET_EXTRA")) {
++                    vaddr ea = strtoull(getenv("STRIX_RESET_EXTRA"), NULL, 0);
++                    memset(b, 0, 0x10000);
++                    cpu_memory_rw_debug(current_cpu, ea, b, 0x10000, false);
++                    fn = g_strdup_printf("%s/reset%d-extra-%llx.bin", getenv("STRIX_RESET_BT"), nd - 1, (unsigned long long)ea);
++                    g_file_set_contents(fn, (char *)b, 0x10000, NULL);
++                    g_free(fn);
++                }
++                g_free(b);
++            }
++        }
++    }
+     if (reboot_action == REBOOT_ACTION_SHUTDOWN &&
+         reason != SHUTDOWN_CAUSE_SUBSYSTEM_RESET) {
+         shutdown_requested = reason;
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/i386/strix_stub.h"
+ #include "qemu/units.h"
+ #include "qemu/cutils.h"
+ #include "qemu/qemu-print.h"
+@@ -57,6 +58,8 @@
+ 
+ #include "disas/capstone.h"
+ #include "cpu-internal.h"
++
++uint8_t strix_init_pending[1024];
+ 
+ static void x86_cpu_realizefn(DeviceState *dev, Error **errp);
+ static void x86_cpu_get_supported_cpuid(uint32_t func, uint32_t index,
+@@ -9344,6 +9347,10 @@
+         *ecx = 0;
+         *edx = 0;
+         break;
++    }
++    strix_cpuid_override(index, count, eax, ebx, ecx, edx);
++    if (index == 0x80000026 && getenv("STRIX_REGS")) {
++        *edx = cpu->apic_id;
+     }
+ }
+ 
+@@ -9446,7 +9453,12 @@
+     env->tr.limit = 0xffff;
+     env->tr.flags = DESC_P_MASK | (11 << DESC_TYPE_SHIFT);
+ 
+-    cpu_x86_load_seg_cache(env, R_CS, 0xf000, 0xffff0000, 0xffff,
++    /* with a PSP the cores start from the BIOS copy in DRAM */
++    if (cs->cpu_index >= 0 && cs->cpu_index < 1024) {
++        strix_init_pending[cs->cpu_index] = 0;
++    }
++    uint32_t strix_cs = getenv("STRIX_RESET_CS") ? strtoul(getenv("STRIX_RESET_CS"), NULL, 0) : 0xffff0000;
++    cpu_x86_load_seg_cache(env, R_CS, strix_cs >> 4 & 0xffff, strix_cs, 0xffff,
+                            DESC_P_MASK | DESC_S_MASK | DESC_CS_MASK |
+                            DESC_R_MASK | DESC_A_MASK);
+     cpu_x86_load_seg_cache(env, R_DS, 0, 0, 0xffff,
+@@ -10666,7 +10678,7 @@
+     if (interrupt_request & CPU_INTERRUPT_POLL) {
+         return CPU_INTERRUPT_POLL;
+     }
+-    if (interrupt_request & CPU_INTERRUPT_SIPI) {
++    if ((interrupt_request & CPU_INTERRUPT_SIPI) && !(env->hflags & HF_SMM_MASK)) {   /* SIPI after a deferred INIT also waits for RSM */
+         return CPU_INTERRUPT_SIPI;
+     }
+ 
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -55,6 +55,7 @@
+ DEF_HELPER_2(syscall, void, env, int)
+ DEF_HELPER_2(sysret, void, env, int)
+ DEF_HELPER_FLAGS_1(pause, TCG_CALL_NO_WG, noreturn, env)
++DEF_HELPER_FLAGS_1(strix_smm_spin, TCG_CALL_NO_RWG, void, i64)
+ DEF_HELPER_FLAGS_3(raise_interrupt, TCG_CALL_NO_WG, noreturn, env, int, int)
+ DEF_HELPER_FLAGS_2(raise_exception, TCG_CALL_NO_WG, noreturn, env, int)
+ DEF_HELPER_FLAGS_1(raise_gpf, TCG_CALL_NO_WG, noreturn, env)
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -1590,6 +1590,11 @@
+ static void gen_CALLF_m(DisasContext *s, X86DecodedInsn *decode)
+ {
+     MemOp ot = decode->op[1].ot;
++
++    /* on AMD the operand is m16:32 even with REX.W */
++    if (ot == MO_64 && s->amd_far_ptr32) {
++        ot = MO_32;
++    }
+ 
+     gen_op_ld_v(s, ot, s->T0, s->A0);
+     gen_add_A0_im(s, 1 << ot);
+@@ -2452,11 +2457,37 @@
+     s->base.is_jmp = DISAS_EOB_ONLY;
+ }
+ 
++/*
++ * The SMM supervisor waits for other cores in a loop without pause. Spinning cores starve the ones they wait for,
++ * so recognize the loop: 2-3 instructions, a RIP relative variable, a jump to its own start
++ */
++static bool strix_smm_wait_loop(DisasContext *s, X86DecodedInsn *decode)
++{
++    vaddr start = s->base.pc_first;
++    if (!(s->flags & HF_SMM_MASK) || !CODE64(s) || s->base.num_insns > 3 || s->pc - start > 16 ||
++        (target_long)decode->immediate != -(target_long)(s->pc - start)) {
++        return false;
++    }
++    CPUX86State *env = cpu_env(current_cpu);
++    uint8_t op = translator_ldub(env, &s->base, start), modrm = translator_ldub(env, &s->base, start + 1);
++    return ((op == 0x8b || op == 0x8a) && (modrm & 0xc7) == 0x05) || ((op == 0x83 || op == 0x80) && modrm == 0x3d);
++}
++
+ static void gen_Jcc(DisasContext *s, X86DecodedInsn *decode)
+ {
+     TCGLabel *taken = gen_new_label();
+ 
+     gen_bnd_jmp(s);
++    if (strix_smm_wait_loop(s, decode)) {
++        TCGLabel *leave = gen_new_label();
++        gen_jcc(s, (decode->b & 0xf) ^ 1, leave);
++        CPUX86State *env = cpu_env(current_cpu);
++        vaddr start = s->base.pc_first;
++        /* the displacement is relative to the end, and cmp has an immediate byte after it */
++        int len = 6 + (translator_ldub(env, &s->base, start) >= 0x80 && translator_ldub(env, &s->base, start) <= 0x83);
++        gen_helper_strix_smm_spin(tcg_constant_i64(start + len + (int32_t)translator_ldl(env, &s->base, start + 2)));
++        gen_set_label(leave);
++    }
+     gen_jcc(s, decode->b & 0xf, taken);
+     gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
+ }
+@@ -2491,6 +2522,10 @@
+ static void gen_JMPF_m(DisasContext *s, X86DecodedInsn *decode)
+ {
+     MemOp ot = decode->op[1].ot;
++
++    if (ot == MO_64 && s->amd_far_ptr32) {
++        ot = MO_32;
++    }
+ 
+     gen_op_ld_v(s, ot, s->T0, s->A0);
+     gen_add_A0_im(s, 1 << ot);
+--- a/target/i386/tcg/excp_helper.c
++++ b/target/i386/tcg/excp_helper.c
+@@ -69,6 +69,37 @@
+         }
+ 
+         qemu_log_mask(CPU_LOG_RESET, "Triple fault\n");
++        if (getenv("STRIX_RESET_BT")) {
++            uint64_t k0 = 0;
++            cpu_memory_rw_debug(env_cpu(env), env->kernelgsbase, &k0, 8, false);
++            fprintf(stderr, "triple fault cpu %d: KERNEL_GS_BASE %#" PRIx64 " ([+0] %#" PRIx64 ") GS.base %#" PRIx64
++                    " LSTAR %#" PRIx64 " STAR %#" PRIx64 " FMASK %#" PRIx64 " smbase %#x\n",
++                    env_cpu(env)->cpu_index, (uint64_t)env->kernelgsbase, k0, (uint64_t)env->segs[R_GS].base,
++                    (uint64_t)env->lstar, (uint64_t)env->star, (uint64_t)env->fmask, env->smbase);
++            {
++                uint64_t fr[10] = { 0 };
++                cpu_memory_rw_debug(env_cpu(env), env->regs[R_EBP], fr, sizeof fr, false);
++                fprintf(stderr, "  frame@rbp %#" PRIx64 ":", (uint64_t)env->regs[R_EBP]);
++                for (int i = 0; i < 10; i++) {
++                    fprintf(stderr, " %#" PRIx64, fr[i]);
++                }
++                fprintf(stderr, "\n");
++                uint64_t g[18] = { 0 };
++                cpu_memory_rw_debug(env_cpu(env), env->gdt.base, g, sizeof g, false);
++                fprintf(stderr, "  GDT %#" PRIx64 " limit %#x:", (uint64_t)env->gdt.base, env->gdt.limit);
++                for (int i = 0; i < 18; i++) {
++                    fprintf(stderr, " %#" PRIx64, g[i]);
++                }
++                fprintf(stderr, "\n");
++            }
++            if (env->segs[R_GS].base) {
++                uint64_t t0 = env->segs[R_GS].base - env_cpu(env)->cpu_index * 0x20ULL, e[4];
++                for (int i = 0; i < 32; i++) {
++                    cpu_memory_rw_debug(env_cpu(env), t0 + i * 0x20, e, sizeof e, false);
++                    fprintf(stderr, "  [%2d] %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " %#" PRIx64 "\n", i, e[0], e[1], e[2], e[3]);
++                }
++            }
++        }
+ 
+         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+         return EXCP_HLT;
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -18,11 +18,15 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/i386/strix_stub.h"
+ #include "qemu/log.h"
+ #include "accel/tcg/cpu-loop.h"
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+ #include "exec/cputlb.h"
++#include "accel/tcg/probe.h"
++#include "accel/tcg/cpu-mmu-index.h"
++#include "qemu/timer.h"
+ #include "helper-tcg.h"
+ 
+ /*
+@@ -89,6 +93,21 @@
+     raise_exception_err(env, EXCP06_ILLOP, 0);
+ }
+ 
++static uint64_t *strix_host_word(CPUX86State *env, uint64_t addr)
++{
++    void *word = NULL;
++    int flags = probe_access_flags(env, addr & ~7ULL, 8, MMU_DATA_LOAD, cpu_mmu_index(env_cpu(env), false), true, &word, 0);
++    return flags ? NULL : word;
++}
++
++void HELPER(strix_smm_spin)(uint64_t addr)
++{
++    if (strix_shared_thread()) {
++        strix_park(strix_host_word(cpu_env(current_cpu), addr), 200 * SCALE_US);
++        cpu_exit(current_cpu);
++    }
++}
++
+ G_NORETURN void HELPER(pause)(CPUX86State *env)
+ {
+     CPUState *cs = env_cpu(env);
+@@ -97,8 +116,23 @@
+     do_end_instruction(env);
+     HELPER(rechecking_single_step)(env);
+ 
++    strix_waiting();
++    if (strix_shared_thread()) {
++        if (env->hflags & HF_SMM_MASK) {
++            strix_park(strix_host_word(env, env->regs[R_ECX]), 200 * SCALE_US);   /* the argument of WaitForSemaphore() in EDK2 */
++        }
++        cs->exception_index = EXCP_INTERRUPT;
++        cpu_loop_exit(cs);
++    }
+     /* Just let another CPU run.  */
+     cs->exception_index = EXCP_INTERRUPT;
++    static int own_thread = -1;
++    if (own_thread < 0) {
++        own_thread = qemu_tcg_mttcg_enabled() && getenv("STRIX_REGS");
++    }
++    if (own_thread) {
++        cs->exception_index = -1;   /* every CPU has its own thread: do not leave the execution loop and queue for the BQL */
++    }
+     cpu_loop_exit(cs);
+ }
+ 
+--- a/target/i386/tcg/system/excp_helper.c
++++ b/target/i386/tcg/system/excp_helper.c
+@@ -408,6 +408,18 @@
+             goto do_fault_pk_protect;
+         }
+         prot &= pkr_prot;
++    }
++
++    /*
++     * On the first SMI the boot core releases the others and makes SMM pages read only, while they still have to write there.
++     * Emulated cores may come late, and after a page fault the firmware leaves them hanging in SMM. Let them write
++     */
++    if ((env->hflags & HF_SMM_MASK) && !is_user && env_cpu(env)->cpu_index) {
++        static int strix = -1;
++        if (strix < 0) {
++            strix = getenv("STRIX_REGS") != NULL;
++        }
++        prot |= strix ? PAGE_WRITE : 0;
+     }
+ 
+     if ((prot & (1 << access_type)) == 0) {
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -18,6 +18,8 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/i386/strix_stub.h"
++#include "accel/tcg/probe.h"
+ #include "qemu/main-loop.h"
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+@@ -319,7 +321,10 @@
+             }
+             break;
+         }
+-        /* XXX: exception? */
++        if ((uint32_t)env->regs[R_ECX] == 0xc0010111) {
++            env->smbase = (uint32_t)val;
++        }
++        strix_msr_write((uint32_t)env->regs[R_ECX], val);
+         break;
+     }
+     return;
+@@ -418,11 +423,13 @@
+         break;
+     case MSR_MTRRfix64K_00000:
+         val = env->mtrr_fixed[0];
++        strix_amd_fixmtrr(&val);
+         break;
+     case MSR_MTRRfix16K_80000:
+     case MSR_MTRRfix16K_A0000:
+         val = env->mtrr_fixed[(uint32_t)env->regs[R_ECX] -
+                               MSR_MTRRfix16K_80000 + 1];
++        strix_amd_fixmtrr(&val);
+         break;
+     case MSR_MTRRfix4K_C0000:
+     case MSR_MTRRfix4K_C8000:
+@@ -434,6 +441,7 @@
+     case MSR_MTRRfix4K_F8000:
+         val = env->mtrr_fixed[(uint32_t)env->regs[R_ECX] -
+                               MSR_MTRRfix4K_C0000 + 3];
++        strix_amd_fixmtrr(&val);
+         break;
+     case MSR_MTRRdefType:
+         val = env->mtrr_deftype;
+@@ -494,8 +502,11 @@
+             val = env->mce_banks[offset];
+             break;
+         }
+-        /* XXX: exception? */
+-        val = 0;
++        if ((uint32_t)env->regs[R_ECX] == 0xc0010111) {
++            val = env->smbase;
++            break;
++        }
++        strix_msr_read((uint32_t)env->regs[R_ECX], &val);
+         break;
+     }
+     env->regs[R_EAX] = (uint32_t)(val);
+@@ -517,6 +528,8 @@
+     cpu_loop_exit(cs);
+ }
+ 
++static uint64_t strix_mon_pa[256];
++
+ void HELPER(monitor)(CPUX86State *env, target_ulong ptr)
+ {
+     if ((uint32_t)env->regs[R_ECX] != 0) {
+@@ -524,6 +537,10 @@
+     }
+     /* XXX: store address? */
+     cpu_svm_check_intercept_param(env, SVM_EXIT_MONITOR, 0, GETPC());
++    CPUState *cs = env_cpu(env);
++    if (cs->cpu_index < 256) {
++        strix_mon_pa[cs->cpu_index] = (ptr & ~7ULL) | 1;
++    }
+ }
+ 
+ G_NORETURN void HELPER(mwait)(CPUX86State *env, int next_eip_addend)
+@@ -538,6 +555,31 @@
+ 
+     /* XXX: not complete but not completely erroneous */
+     if (cs->cpu_index != 0 || CPU_NEXT(cs) != NULL) {
++        /* with several CPUs QEMU does not sleep in MWAIT and idle UEFI cores load the host */
++        static int strix_mw = -1;
++        if (strix_mw < 0) {
++            strix_mw = getenv("STRIX_REGS") ? (getenv("STRIX_MWAIT_US") ? atoi(getenv("STRIX_MWAIT_US")) : 1000000) : 0;
++        }
++        uint64_t mpa = cs->cpu_index < 256 ? strix_mon_pa[cs->cpu_index] : 0, *word = NULL;
++        if (mpa && probe_access_flags(env, mpa & ~7ULL, 8, MMU_DATA_LOAD, cpu_mmu_index(cs, false), true, (void **)&word, 0)) {
++            word = NULL;
++        }
++        if (strix_shared_thread()) {
++            strix_park(word, word ? NANOSECONDS_PER_SECOND : SCALE_MS);
++            cs->exception_index = EXCP_INTERRUPT;
++            cpu_loop_exit(cs);
++        }
++        if (word) {
++            strix_mwait_begin(word);
++        }
++        for (int t = 0, step = 50; t < strix_mw; t += step, step = MIN(step * 2, 1000)) {
++            /* a request that cannot be delivered does not wake the core */
++            if (cpu_has_work(cs) || qatomic_read(&cs->exit_request) || (word && strix_mwait_written()) || (!word && t >= 1000)) {
++                break;
++            }
++            g_usleep(step);
++        }
++        strix_mwait_end();
+         HELPER(pause)(env);
+     } else {
+         HELPER(hlt)(env);
+--- a/target/i386/tcg/system/smm_helper.c
++++ b/target/i386/tcg/system/smm_helper.c
+@@ -18,11 +18,30 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/main-loop.h"
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+ #include "exec/log.h"
+ #include "tcg/helper-tcg.h"
++#include "qemu/timer.h"
++#include "hw/i386/strix_stub.h"
+ 
++static FILE *strix_smmlog(void)
++{
++    static FILE *f;
++    static bool tried;
++    if (!tried) {
++        tried = true;
++        if (getenv("STRIX_SMMLOG")) {
++            f = fopen(getenv("STRIX_SMMLOG"), "w");
++            if (f) {
++                setvbuf(f, NULL, _IOLBF, 0);
++            }
++        }
++    }
++    return f;
++}
++
+ static void sm_state_init_64(X86CPU *cpu)
+ {
+ #ifdef TARGET_X86_64
+@@ -152,10 +171,14 @@
+     CPUX86State *env = &cpu->env;
+ 
+     qemu_log_mask(CPU_LOG_INT, "SMM: enter\n");
++    if (strix_smmlog()) {
++        fprintf(strix_smmlog(), "%" PRId64 " E cpu%d smbase=%x rip=%" PRIx64 " cs=%x\n", qemu_clock_get_us(QEMU_CLOCK_REALTIME), CPU(cpu)->cpu_index, env->smbase, (uint64_t)env->eip, env->segs[R_CS].selector);
++    }
+     log_cpu_state_mask(CPU_LOG_INT, CPU(cpu), CPU_DUMP_CCOP);
+ 
+     env->msr_smi_count++;
+     env->hflags |= HF_SMM_MASK;
++    strix_smm_entered(CPU(cpu)->cpu_index);
+     if (env->hflags2 & HF2_NMI_MASK) {
+         env->hflags2 |= HF2_SMM_INSIDE_NMI_MASK;
+     } else {
+@@ -332,6 +355,8 @@
+     }
+ }
+ 
++extern uint8_t strix_init_pending[1024];
++
+ void HELPER(rsm)(CPUX86State *env)
+ {
+     X86CPU *cpu = env_archcpu(env);
+@@ -347,6 +372,16 @@
+     }
+     env->hflags2 &= ~HF2_SMM_INSIDE_NMI_MASK;
+     env->hflags &= ~HF_SMM_MASK;
++    strix_smm_left(cpu->parent_obj.cpu_index);
++    if (cpu->parent_obj.cpu_index < 1024 && strix_init_pending[cpu->parent_obj.cpu_index]) {
++        strix_init_pending[cpu->parent_obj.cpu_index] = 0;
++        bql_lock();
++        cpu_interrupt(CPU(cpu), CPU_INTERRUPT_INIT);
++        bql_unlock();
++    }
++    if (strix_smmlog()) {
++        fprintf(strix_smmlog(), "%" PRId64 " X cpu%d smbase=%x rip=%" PRIx64 "\n", qemu_clock_get_us(QEMU_CLOCK_REALTIME), cpu->parent_obj.cpu_index, env->smbase, (uint64_t)env->eip);
++    }
+ 
+     qemu_log_mask(CPU_LOG_INT, "SMM: after RSM\n");
+     log_cpu_state_mask(CPU_LOG_INT, CPU(cpu), CPU_DUMP_CCOP);
+--- a/target/i386/tcg/tcg-cpu.c
++++ b/target/i386/tcg/tcg-cpu.c
+@@ -143,8 +143,17 @@
+     return !(env->eflags & RF_MASK);
+ }
+ 
++extern uint8_t strix_init_pending[1024];
++
+ static void x86_cpu_exec_reset(CPUState *cs)
+ {
++    /* INIT is held until RSM, or the SMM supervisor loses count of its cores */
++    if ((cpu_env(cs)->hflags & HF_SMM_MASK) && getenv("STRIX_REGS") && cs->cpu_index < 1024) {
++        strix_init_pending[cs->cpu_index] = 1;
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_INIT);
++        return;
++    }
++
+     CPUArchState *env = cpu_env(cs);
+ 
+     cpu_svm_check_intercept_param(env, SVM_EXIT_INIT, 0, 0);
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -127,6 +127,7 @@
+     int cpuid_ext_features;
+     int cpuid_ext2_features;
+     int cpuid_ext3_features;
++    bool amd_far_ptr32;
+     int cpuid_7_0_ebx_features;
+     int cpuid_7_0_ecx_features;
+     int cpuid_7_1_eax_features;
+@@ -3569,6 +3570,7 @@
+     dc->cpuid_ext_features = env->features[FEAT_1_ECX];
+     dc->cpuid_ext2_features = env->features[FEAT_8000_0001_EDX];
+     dc->cpuid_ext3_features = env->features[FEAT_8000_0001_ECX];
++    dc->amd_far_ptr32 = IS_AMD_CPU(env);
+     dc->cpuid_7_0_ebx_features = env->features[FEAT_7_0_EBX];
+     dc->cpuid_7_0_ecx_features = env->features[FEAT_7_0_ECX];
+     dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -60,7 +60,8 @@
+ 
+ #define VNC_REFRESH_INTERVAL_BASE GUI_REFRESH_INTERVAL_DEFAULT
+ #define VNC_REFRESH_INTERVAL_INC  50
+-#define VNC_REFRESH_INTERVAL_MAX  GUI_REFRESH_INTERVAL_IDLE
++/* 3 s of the idle default is the delay of the first key after a pause */
++#define VNC_REFRESH_INTERVAL_MAX  50
+ static const struct timeval VNC_REFRESH_STATS = { 0, 500000 };
+ static const struct timeval VNC_REFRESH_LOSSY = { 2, 0 };
+ 

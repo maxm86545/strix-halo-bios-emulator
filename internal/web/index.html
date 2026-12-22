@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Strix Halo BIOS emulator</title>
+<style>
+html, body { margin: 0; height: 100%; background: #111; color: #bbb; font: 14px system-ui, sans-serif }
+#bar { height: 28px; line-height: 28px; padding: 0 12px; display: flex; gap: 12px; align-items: center }
+#status { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#screen { height: calc(100% - 28px) }
+</style>
+</head>
+<body>
+<div id="bar"><span id="status">Connecting…</span><button id="mouse">Use mouse</button></div>
+<div id="screen"></div>
+<script type="module">
+import RFB from './novnc/core/rfb.js';
+
+const status = document.getElementById('status');
+const screen = document.getElementById('screen');
+const name = await (await fetch('name')).text();
+document.title = `${name} — Strix Halo BIOS emulator`;
+let rfb;
+
+function connect() {
+    const url = new URL('screen', location.href);
+    url.protocol = url.protocol.replace('http', 'ws');
+    rfb = new RFB(screen, url.href);
+    rfb.scaleViewport = true;
+    rfb.addEventListener('connect', () => {
+        status.textContent = `${name}: click the screen and use the keyboard`;
+        rfb.focus();
+    });
+    rfb.addEventListener('disconnect', () => {
+        status.textContent = `${name}: the machine is not running`;
+        setTimeout(connect, 2000);
+    });
+}
+connect();
+
+// The firmware understands a relative mouse only, so its pointer cannot follow the one of the browser: capture the mouse and send movements.
+const captured = () => screen.contains(document.pointerLockElement);
+const queue = [];
+let sending = false;
+
+async function send(event) {
+    const last = queue.at(-1);
+    if (last && !last.button && !event.button) {
+        last.dx += event.dx;
+        last.dy += event.dy;
+    } else {
+        queue.push(event);
+    }
+    if (sending) return;
+    sending = true;
+    while (queue.length) {
+        await fetch('mouse', { method: 'POST', body: JSON.stringify(queue.shift()) }).catch(() => {});
+    }
+    sending = false;
+}
+
+for (const type of ['mousemove', 'mousedown', 'mouseup', 'wheel']) {
+    screen.addEventListener(type, (e) => {
+        e.stopPropagation();
+        if (type === 'mousedown') rfb.focus();
+        if (!captured()) return;
+        if (type === 'mousemove') send({ dx: e.movementX, dy: e.movementY });
+        if (type === 'mousedown' || type === 'mouseup') {
+            send({ button: ['left', 'middle', 'right'][e.button], down: type === 'mousedown' });
+        }
+    }, { capture: true });
+}
+
+document.getElementById('mouse').addEventListener('click', () => {
+    screen.querySelector('canvas').requestPointerLock();
+    rfb.focus();
+});
+document.addEventListener('pointerlockchange', () => {
+    status.textContent = captured() ? `${name}: press Esc to release the mouse` : `${name}: click the screen and use the keyboard`;
+});
+</script>
+</body>
+</html>

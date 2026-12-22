@@ -1,0 +1,22 @@
+# Insyde (Framework, Lenovo)
+pmtimer 0x408 0x0
+# Its own bus numbers: 03.2 (NVMe) is C3, 08.1 (display, console path) is C4, 08.3 (USB) is C6. Move the QEMU devices there
+pcipass 0xc400 0xf0
+pcipass 0xc300 0xe0
+pcipass 0xc600 0xe8
+pcipass 0xf0 0xffffff
+pcipass 0xe0 0xffffff
+pcipass 0xe8 0xffffff
+# SMI command port 0xB0. Without it SMM is never entered and variables are not written
+smiport 0xb0 0x0
+# Upper CMOS bank and battery backed CMOS: Insyde checks its checksum
+cmoshi 0x72 0x0
+# Ready bit at 0xFEEC25AC and "enabled" status of the I2C controllers: without them the firmware waits for timeouts
+range 0xfeec2000 0x1000
+mmio 0xfeec25ac 0x80
+range 0xfedc2000 0x5000
+mmiomirror 0xfedc206c 0xfedc209c
+mmiomirror 0xfedc306c 0xfedc309c
+mmiomirror 0xfedc406c 0xfedc409c
+mmiomirror 0xfedc506c 0xfedc509c
+mmiomirror 0xfedc606c 0xfedc609c

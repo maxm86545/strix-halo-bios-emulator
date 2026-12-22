@@ -1,0 +1,7 @@
+*
+!go.mod
+!go.sum
+!*.go
+!internal
+!qemu/build.sh
+!qemu/strix.patch

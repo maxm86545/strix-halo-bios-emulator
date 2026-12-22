@@ -1,0 +1,14 @@
+/strix-halo-bios-emulator
+/qemu/build/
+/qemu/qemu-*/
+/qemu/*.tar.xz*
+# firmware never belongs here
+*.bin
+*.BIN
+*.zip
+*.7z
+*.rar
+*.exe
+*.cap
+*.fd
+*.rom

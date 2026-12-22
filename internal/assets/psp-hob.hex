@@ -1,0 +1,9 @@
+# Memory information the PSP leaves at 0x7D700000: three GUID records, the date of the memory training is made up
+00000: 9b 23 42 82 65 0a cf 43 a1 b8 cc 23 51 7b 3c 01
+00010: 1c 00 00 00 00 00 70 7d 00 00 01 00 6c 00 00 00
+00020: 94 ff 00 00 44 00 00 00 03 00 00 00 16 5a e4 ac
+00030: 14 e2 5f 82 32 96 2c 47 af 05 af 4d a4 35 10 b9
+00040: 14 00 00 00 00 00 00 00 ff 00 00 00 ff 00 00 00
+00050: 01 01 1a 14 01 01 1a 14 9b 23 42 82 65 0a cf 43
+00060: a1 b8 cc 23 51 7b 3c 01 00 00 00 00
+0006c:

@@ -1,0 +1,106 @@
+# Hardware answers common to all firmware. Line format: qemu/strix.patch, header of hw/i386/strix_stub.c.
+# File names are relative to the directory the machine runs in.
+
+# Top of memory as the boot loader leaves it on a 128 GB board: TOP_MEM = 2 GB, TOM2 = 0x20_8000_0000
+msr 0xc001001a 0x80000000
+msr 0xc001001d 0x2080000000
+# ACPI PM timer, used for all delays: I/O port and the FCH MMIO copy
+pmtimer 0x808 0x0
+pmtimermmio 0xfed80808 0x0
+
+# SMU mailbox: message 0x3B10928, response 0x3B10978 (1 = done), arguments from 0x3B10998
+smnack 0x3b10928 0x3b10978 0x1
+# SMU message 0x4: CPU name in 12 parts
+smuname 0x3b10928 0x4 0x3b10998
+# SMU message 0x5E: overclocking capabilities mask, value of a real 395. With 0 the AMD Overclocking page disappears
+smureply 0x3b10928 0x5e 0x3b10998 0xc6
+
+# PSP mailbox: bit 31 = ready; the command goes to the same register, the answer is always "ready, status 0"
+smnack 0x3810970 0x3810970 0x80000000
+# PSP MMIO window: the usual base, the one ASUS PX13 and TUF A14 use, and wherever the firmware moves it to (SMN 0x13B102E0)
+smnwin 0xfd300000 0x100000 0x3800000
+smnwin 0xfd200000 0x100000 0x3800000
+smnwindyn 0x13b102e0 0x3800000
+# PSP command 0x7B: copy the DXE volume from flash to DRAM
+pspcopy 0x3810970 0x7b 0x0 0x0 0x0
+# PSP command 0x27 (QueryCaps): fTPM is supported. Without it the firmware asks to reset the fTPM and reboots
+pspbuf 0x27 0x8 0x1
+# ROM Armor 3: once the flash is locked, NVRAM writes from SMM go through the PSP. 0x50 - flash size, 0x51 - SPI transactions
+pspbuf 0x50 0x8 0x2000000
+pspspi 0x51 0x0
+
+# Flash: in SMN space, below 4 GB (upper half) and the 64-bit ROM3 window
+smnfile 0x44000000 flash.bin
+romfile 0xff000000 0x1000000 0x1000000 flash.bin
+romfile 0xfd00000000 0x0 0x2000000 flash.bin
+# ROM3 base in the SPI controller; with 0 the SMM driver treats flash offsets as addresses and reads RAM instead
+smn 0x2dc4060 0x0
+smn 0x2dc4064 0xfd
+# FCH SPI controller with a Winbond W25Q256
+spi 0xfec10000 0x0
+# Write NVRAM and APCB changes back to flash.bin
+flashsave 0x1 0x0
+# On reset copy updated APCB blocks from RAM to flash
+apcbflush 0x1 0x0
+# LPC 00:14.3: RomProtect0-3 read as FF in the snapshot (hidden after boot), which would write protect everything
+pcipoke 0xa3 0x50 0x0
+pcipoke 0xa3 0x54 0x0
+pcipoke 0xa3 0x58 0x0
+pcipoke 0xa3 0x5c 0x0
+
+# AMD releases the other cores through SMN instead of INIT/SIPI
+smnaprelease 0x203c0020 0x0
+smnaprelease 0x20bc0020 0x0
+# Fuses: bit 7 - SMT is on, bits 8-23 - disabled cores
+smn 0x3820810 0x80
+# NBIO command register: bit 31 = done
+smn 0xc9109c8 0x80000000
+smnsetbits 0xc9109c8 0x80000000
+
+# Software SMI: command port 0xB2, FCH status registers (write 1 to clear)
+smiport 0xb2 0x0
+w1c 0xfed80280 0x14
+w1c 0xfed80200 0x4
+w1c 0xfed80210 0x4
+smistatbit 0xfed80288 0x800
+
+# FCH UART 0 (firmware debug output), reset port (who resets the machine goes to the log), POST codes
+uart 0xfedc9000 0x0
+resetport 0xcf9 0x0
+iorange 0x80 0x4
+# FCH SMBus without devices, otherwise every transaction times out
+smbus 0xb00 0x0
+
+# Embedded controller: ACPI ports 0x62/0x66 backed by the H2RAM window where the menu reads the EC version
+ec 0x62 0x0
+ecmem 0xfe800400 0x0
+range 0xfe800000 0x1000
+romfile 0xfe800400 0x0 0x100 ecram.bin
+# ASUS TUF A14 board controller: index/data pair with a command register
+idxport 0x270 0x90
+# Vendor channels of embedded controllers, data and status port: ASUS TUF A14, other ASUS, Lenovo, HP. Without them the firmware polls a
+# port that reads as "busy" until its timeout, tens of seconds in total
+ecsimple 0x68 0x6c
+ecsimple 0x257 0x258
+ecsimple 0x5b0 0x5b4
+ecsimple 0x6a 0x6e
+
+# Devices that are only register snapshots and hang or crash their drivers: USB4 host routers, Radeon, IOMMU, NVMe
+pcihide 0xc805 0x0
+pcihide 0xc806 0x0
+pcihide 0xc600 0x0
+pcihide 0xc601 0x0
+pcihide 0x2 0x0
+pcihide 0xc500 0x0
+# Real QEMU devices instead: display 00:1E.0, xHCI 00:1D.0, NVMe 00:1C.0 with Samsung 990 PRO IDs
+pcipass 0xf0 0x0
+pcipass 0xe8 0x0
+pcipass 0xe0 0x0
+pciid 0xe0 0xa80c144d 0xa801144d
+
+# SMM supervisor (two builds): on real hardware all cores enter the first SMI within microseconds, an emulated core may be late, skip its
+# setup and crash in SMM later. Let late cores do the setup too
+mempatch 0x7b000000 0x1000000 488b052b720000483bc50f858600000044382513720000 ??????????????3cff90??????????????????????????
+mempatch 0x7b000000 0x1000000 488b058b6f000048b9ff000000000000ff483bc175194885db7514488b05706f0000480d00ff0000488905636f0000 ????????????????????ffff??????????????????????????????????????????????35ff00??????????????????
+mempatch 0x7b000000 0x1000000 488b05b4730000483bc50f8582000000803da073000001 ??????????????3cff90??????????????????????????
+mempatch 0x7b000000 0x1000000 488b05f670000048b9ff000000000000ff483bc175194885db7514488b05db700000480d00ff0000488905ce700000 ????????????????????ffff??????????????????????????????????????????????35ff00??????????????????
